@@ -1,3 +1,7 @@
+// Nookara account + Glint API (see CONTRACT.md).
+//   sign-in: the Glint app on Nookara (docs/APPS.md in VELORA): the browser sends a one-time grant back to a throwaway
+//            127.0.0.1 page here, which swaps for the token; the token is kept encrypted with Electron safeStorage (DPAPI) in userData/session.bin, never in plain text
+//   upload:  the trimmed MP4 goes straight to Nookara media (10 MB chunks, Pro only), then it's registered with Glint
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -8,10 +12,13 @@ const gnet = require('./net');
 const VELORA = 'https://nookara.cc';
 const GLINT = 'https://clips.nookara.cc/api';
 const APP_ID = 'app_7c41e9b02fd86a35c1e7';
-const APP_ORIGIN = 'https://clips.nookara.cc';
+const APP_ORIGIN = 'https://clips.nookara.cc'; // Nookara only takes this app's tokens from its own addresses
 const CHUNK = 10 * 1024 * 1024;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// The address the browser comes back to with the grant: a page on a free 127.0.0.1 port, there for this one sign-in. The grant is in the
+// link's #fragment (browsers don't send that), so the page reads it and posts it here. Only the code this sign-in started counts.
+// -> { url, grant(code, ms) -> grant | null, close() }. flow.cancelled ends the wait.
 async function waitForGrant(flow) {
   let found = null;
   const page = `<!doctype html><meta charset="utf-8"><title>Glint</title><body style="background:#0e0e12;color:#e8e8ee;font:15px system-ui;display:grid;place-items:center;height:90vh"><p id="m">Signing you in to Glint...</p><script>
@@ -22,11 +29,12 @@ fetch('/grant', { method: 'POST', headers: { 'Content-Type': 'application/json' 
 </script>`;
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }); return res.end(page); }
+    // (application/json can't be sent cross-site without a preflight, which is never answered here)
     if (req.method === 'POST' && req.url === '/grant' && /^application\/json/.test(req.headers['content-type'] || '')) {
       let b = '';
       req.on('data', d => { if (b.length < 4096) b += d; });
       req.on('end', () => {
-        let j = null; try { j = JSON.parse(b); } catch {  }
+        let j = null; try { j = JSON.parse(b); } catch { /* answered below */ }
         if (j?.code && j?.grant) found = { code: String(j.code), grant: String(j.grant) };
         res.writeHead(found ? 204 : 400).end();
       });
@@ -56,8 +64,8 @@ class Velora {
     this.file = path.join(dir, 'session.bin');
     this.ua = `Glint/${version} (Windows)`;
     this.token = this.load();
-    this.me = null;
-    this.flow = null;
+    this.me = null;      // normalised account (see account())
+    this.flow = null;    // sign-in in progress
   }
   load() {
     try {
@@ -70,7 +78,7 @@ class Velora {
     try {
       if (!token) fs.rmSync(this.file, { force: true });
       else if (safeStorage.isEncryptionAvailable()) fs.writeFileSync(this.file, safeStorage.encryptString(token));
-    } catch {  }
+    } catch { /* fine - just won't stay signed in */ }
   }
 
   async req(base, p, { method = 'GET', body, auth = true, form, raw, signal, timeout = 20000, viaNode = false } = {}) {
@@ -84,7 +92,7 @@ class Velora {
     if (signal?.aborted) throw new ApiError('cancelled', 0);
     let r, text;
     try {
-      if (raw || nookara) { const x = await gnet.sendBuffer(base + p, { method, headers, body: payload, signal, timeout, node: viaNode }); r = { ok: x.status >= 200 && x.status < 300, status: x.status }; text = x.text; }
+      if (raw || nookara) { const x = await gnet.sendBuffer(base + p, { method, headers, body: payload, signal, timeout, node: viaNode }); r = { ok: x.status >= 200 && x.status < 300, status: x.status }; text = x.text; } // big upload bodies + anything with an Origin (lib/net.js)
       else { r = await fetch(base + p, { method, headers, body: payload, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout) }); text = await r.text(); }
     } catch (e) { if (signal?.aborted || e?.code === 'cancelled') throw new ApiError('cancelled', 0); throw e; }
     let j = null;
@@ -96,6 +104,7 @@ class Velora {
     return j;
   }
 
+  // ── sign in ──
   async signIn(onState) {
     if (this.flow) this.flow.cancelled = true;
     const flow = { cancelled: false };
@@ -124,6 +133,7 @@ class Velora {
   cancelSignIn() { if (this.flow) this.flow.cancelled = true; }
   signOut() { this.store(null); this.me = null; }
 
+  // /account/me -> { username, color, pfp, tier, pro } (cached ~5 min)
   async account(force = false) {
     if (!this.token) { this.me = null; return null; }
     if (!force && this.me && Date.now() - this.me.at < 5 * 60e3) return this.me;
@@ -133,11 +143,12 @@ class Velora {
       this.me = { username: j?.account?.username || '', color: j?.profile?.color || '', pfp: j?.profile?.pfp || '', tier, at: Date.now() };
     } catch (e) {
       if (e.status === 401) return null;
-      if (!this.me) throw e;
+      if (!this.me) throw e; // offline: keep the old one
     }
     return this.me;
   }
 
+  // ── upload: chunked Nookara media upload -> { url } ──
   async uploadVideo(file, name, onProgress, signal) {
     const size = fs.statSync(file).size;
     const total = Math.max(1, Math.ceil(size / CHUNK));
@@ -149,7 +160,11 @@ class Velora {
         const len = Math.min(CHUNK, size - i * CHUNK);
         const buf = Buffer.alloc(len);
         fs.readSync(fd, buf, 0, len, i * CHUNK);
+        // multipart built into one buffer: the same bytes over net.fetch or Node's fetch (no stream bodies)
         const form = gnet.multipart({ sessionId, chunkIndex: String(i), totalChunks: String(total) }, { field: 'chunk', name: `chunk_${i}`, data: buf });
+        // a hiccup on one chunk: try it again a couple of times before giving up
+        // retries go over Node's fetch (plain TCP): a chunk that timed out (408) or arrived cut off (400 upload_error)
+        // over Chromium's stack gets a second chance on the path that worked through 1.1.7
         for (let attempt = 0; ; attempt++) {
           try { await this.req(VELORA, '/media/video/chunk', { method: 'POST', raw: form, signal, timeout: 120000, viaNode: attempt > 0 }); break; }
           catch (e) {
@@ -167,8 +182,11 @@ class Velora {
     return r;
   }
 
+  // ── Glint backend ──
   createClip(body, signal) { return this.req(GLINT, '/clips', { method: 'POST', body, timeout: 60000, signal }); }
   replaceClip(id, body, signal) { return this.req(GLINT, `/clips/${encodeURIComponent(id)}/replace`, { method: 'POST', body, timeout: 60000, signal }); }
+  // account space: /storage/info/usage (needs STORAGE_READ - tokens from before 1.1.3 don't have it), else the same
+  // totals from /account/me (storage_used / storage_limit). -> { usage, limit, remaining } | { needsSignIn: true } | null
   async storageUsage() {
     if (!this.token) return null;
     try {
@@ -179,7 +197,7 @@ class Velora {
       const j = await this.req(VELORA, '/account/me');
       const used = Number(j?.account?.storage_used), limit = Number(j?.storage_limit);
       if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) return { usage: used, limit, remaining: Math.max(0, limit - used), via: 'account' };
-    } catch {  }
+    } catch { /* fall through */ }
     return { needsSignIn: true };
   }
   async mediaList() { const j = await this.req(VELORA, '/media/list'); return Array.isArray(j?.uploads) ? j.uploads : []; }

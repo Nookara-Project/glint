@@ -1,3 +1,10 @@
+// Glint detects games with the SAME module Ember uses (bonfire-desktop/lib/games.js: Discord's detectable list +
+// the local Steam library + Minecraft Java). It is vendored byte-for-byte into lib/vendor/games.js - never edit that
+// copy; Glint's own additions (Hyperfocus, games you added) live in lib/hyperfocus.js + lib/gamedetect.js.
+//
+//   node scripts/sync-games.js          copy Ember's games.js in (runs before `npm start` / `npm run dist`)
+//   node scripts/sync-games.js --check  fail if the vendored copy differs from Ember's (runs in predist + tests)
+// EMBER_DIR overrides where Ember's source is (default ../../bonfire-desktop next to the glint repo).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');

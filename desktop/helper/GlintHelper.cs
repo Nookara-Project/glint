@@ -1,3 +1,22 @@
+// Glint's native helper - one small console program (built with the in-box .NET Framework csc.exe, see
+// scripts/build-helper.js) so the app needs no native Node modules. Modes:
+//
+//   glint-helper audio --track <kind>:<source>[@gain] ...
+//       One output TRACK per --track, written to stdout as raw float32 LE 48000 Hz with 2 channels per track
+//       interleaved (ffmpeg splits them back into separate AAC streams). Sources:
+//         proc=<pid>[:fallback]  process loopback of that process tree (Win10 2004+/11); fallback = the system mix
+//         app=a.exe,b.exe        process loopback of an app, attached/detached while it runs (Discord, Fluxer, Ember)
+//         dev=<id|default>       a microphone
+//         sys                    the whole system mix (loopback of the default output, follows device changes)
+//       Every track is locked to the wall clock (silence when nothing plays), so the timelines never drift from the
+//       video or each other. Ends when stdin closes. Status/attach/detach lines (JSON) go to stderr.
+//   glint-helper devices      -> JSON list of microphones [{id,name,default}]
+//   glint-helper procs        -> JSON list of processes [{i,pp,p,t,w,title,c}] (pid, parent, exe path, start time ISO,
+//                                has a visible window + its title, command line for java* only - Minecraft detection)
+//   glint-helper gpu          -> JSON {name, vendor, device, driver} of adapter 0 (cache key for the encoder probe)
+//   glint-helper fg           -> JSON {pid, path, title, fullscreen, mon} of the foreground window (the "not recording" hint)
+//   glint-helper monitor <pid,pid,...> -> JSON {found, idx, x, y, w, h, hwnd} for the biggest visible window of those
+//                                processes: idx = the ffmpeg ddagrab output_idx of its monitor (DXGI output on adapter 0)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -8,6 +27,7 @@ using System.Threading;
 
 namespace Glint {
 
+// ───────────────────────── Core Audio COM interop ─────────────────────────
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCo { }
 
 [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -62,6 +82,7 @@ interface IAudioCaptureClient {
   [PreserveSig] int GetNextPacketSize(out uint frames);
 }
 
+// ───────────────────────── DXGI (which ddagrab output a monitor is) ─────────────────────────
 [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
 struct DXGI_OUTPUT_DESC {
@@ -147,6 +168,7 @@ static class Json {
   }
 }
 
+// ── process loopback (Windows 10 2004+ / 11): one app's audio, its whole process tree ──
 [ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IActivateAudioInterfaceAsyncOperation { [PreserveSig] int GetActivateResult(out int activateResult, [MarshalAs(UnmanagedType.IUnknown)] out object activated); }
 [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -166,17 +188,18 @@ class ActivationHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject
 static class ProcLoop {
   [DllImport("Mmdevapi.dll", ExactSpelling = true)]
   static extern int ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path, ref Guid riid, IntPtr activationParams, IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation op);
+  // an IAudioClient that captures what process `pid` (and everything it started) plays, or null + hr
   public static IAudioClient Activate(uint pid, out int hrOut) {
     hrOut = -1;
     IntPtr prm = Marshal.AllocHGlobal(12), pv = Marshal.AllocHGlobal(24);
     try {
-      Marshal.WriteInt32(prm, 0, 1);
-      Marshal.WriteInt32(prm, 4, (int)pid);
-      Marshal.WriteInt32(prm, 8, 0);
+      Marshal.WriteInt32(prm, 0, 1);            // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+      Marshal.WriteInt32(prm, 4, (int)pid);     // TargetProcessId
+      Marshal.WriteInt32(prm, 8, 0);            // PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
       for (int i = 0; i < 24; i += 4) Marshal.WriteInt32(pv, i, 0);
-      Marshal.WriteInt16(pv, 0, 65);
-      Marshal.WriteInt32(pv, 8, 12);
-      Marshal.WriteIntPtr(pv, 16, prm);
+      Marshal.WriteInt16(pv, 0, 65);            // VT_BLOB
+      Marshal.WriteInt32(pv, 8, 12);            // blob size
+      Marshal.WriteIntPtr(pv, 16, prm);         // blob data
       var h = new ActivationHandler();
       Guid iid = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
       IActivateAudioInterfaceAsyncOperation op;
@@ -190,31 +213,33 @@ static class ProcLoop {
   }
 }
 
+// one capture feeding one output track: a device (output loopback / microphone) or a process tree (process loopback).
+// Always float32 48 kHz stereo (AUTOCONVERTPCM; process loopback falls back to 16-bit PCM if float is refused).
 class Source {
   const int SHARED = 0;
   const uint LOOPBACK = 0x00020000, EVENTCB = 0x00040000, AUTOCONVERT = 0x80000000, SRC_QUALITY = 0x08000000;
   static Guid IID_IAudioClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
   static Guid IID_IAudioCaptureClient = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
-  public string Kind;
-  public string Mode = "none";
-  public bool Loopback;
-  public string WantId;
-  public uint Pid;
-  public string[] AppNames;
-  public bool FallbackSystem;
+  public string Kind;                 // game | mic | discord | fluxer | ember | desktop
+  public string Mode = "none";        // device | process | system | none
+  public bool Loopback;               // device mode: output loopback (true) or a microphone (false)
+  public string WantId;               // device mode: a device id (null = the default)
+  public uint Pid;                    // process mode: the root process
+  public string[] AppNames;           // app tracks: program names to look for (attached while running)
+  public bool FallbackSystem;         // process loopback unavailable -> capture the whole system mix instead
   public string DeviceId, Name;
   IAudioClient client; IAudioCaptureClient capture; IntPtr procHandle = IntPtr.Zero;
   ManualResetEvent evt;
   bool pcm16;
   public float Gain = 1f;
-  public float[] Q = new float[48000 * 2 * 4]; public int QLen = 0;
+  public float[] Q = new float[48000 * 2 * 4]; public int QLen = 0; // queued samples (interleaved stereo)
   public bool Alive { get { return client != null; } }
 
   static IntPtr Format(bool pcm) {
     IntPtr p = Marshal.AllocHGlobal(40);
     byte[] b = new byte[40];
     int bits = pcm ? 16 : 32, align = 2 * bits / 8;
-    BitConverter.GetBytes((ushort)0xFFFE).CopyTo(b, 0);
+    BitConverter.GetBytes((ushort)0xFFFE).CopyTo(b, 0);   // WAVE_FORMAT_EXTENSIBLE
     BitConverter.GetBytes((ushort)2).CopyTo(b, 2);
     BitConverter.GetBytes(48000u).CopyTo(b, 4);
     BitConverter.GetBytes((uint)(48000 * align)).CopyTo(b, 8);
@@ -278,7 +303,7 @@ class Source {
       hr = c.Initialize(SHARED, LOOPBACK | EVENTCB | AUTOCONVERT | SRC_QUALITY, 2000000, 0, fmt, IntPtr.Zero);
       Marshal.FreeHGlobal(fmt);
       if (hr == 0) { pcm16 = pcm; break; }
-      if (!pcm) {
+      if (!pcm) { // a client can only be initialised once: activate a fresh one for the PCM try
         try { Marshal.ReleaseComObject(c); } catch { }
         c = ProcLoop.Activate(pid, out hr);
         if (c == null) return false;
@@ -287,7 +312,7 @@ class Source {
     if (hr != 0) { Program.Status("{\"warn\":\"process_init\",\"kind\":" + Json.S(Kind) + ",\"hr\":" + hr + "}"); return false; }
     if (!Finish(c, true)) return false;
     Pid = pid;
-    procHandle = Native.OpenProcess(0x00100000, false, pid);
+    procHandle = Native.OpenProcess(0x00100000, false, pid); // SYNCHRONIZE: to notice when it exits
     return true;
   }
   public bool ProcessExited() { return procHandle != IntPtr.Zero && Native.WaitForSingleObject(procHandle, 0) == 0; }
@@ -329,6 +354,7 @@ class Source {
     }
     return true;
   }
+  // n stereo frames into mix (silence when short)
   public void Take(float[] mix, int frames) {
     int n = frames * 2, have = Math.Min(n, QLen);
     for (int i = 0; i < have; i++) { float v = Q[i] * Gain; mix[i] = v > 1f ? 1f : v < -1f ? -1f : v; }
@@ -345,6 +371,8 @@ static class Program {
 
   [MTAThread]
   static int Main(string[] args) {
+    // text output must be UTF-8: the default OEM code page (437 etc.) best-fits chars like U+2022 to raw control bytes
+    // (0x07), which broke JSON.parse of the whole process list on PCs without the UTF-8 system locale
     var utf8 = new UTF8Encoding(false);
     Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
     Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
@@ -361,6 +389,7 @@ static class Program {
     return 1;
   }
 
+  // the root process of a running app (by program names): one whose parent isn't the same app
   static uint FindApp(string[] names) {
     IntPtr snap = Native.CreateToolhelp32Snapshot(2, 0);
     var e = new PROCESSENTRY32W(); e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
@@ -372,7 +401,7 @@ static class Program {
     Native.CloseHandle(snap);
     uint best = 0; int bestKids = -1;
     foreach (var kv in pids) {
-      if (pids.ContainsKey(kv.Value)) continue;
+      if (pids.ContainsKey(kv.Value)) continue; // a child of the same app
       int kids = 0; foreach (var o in pids) if (o.Value == kv.Key) kids++;
       if (kids > bestKids) { best = kv.Key; bestKids = kids; }
     }
@@ -402,6 +431,7 @@ static class Program {
       tracks.Add(s);
     }
     if (tracks.Count == 0) tracks.Add(new Source { Kind = "desktop", Mode = "silent" });
+    // open everything that can be opened now
     var state = new string[tracks.Count];
     for (int k = 0; k < tracks.Count; k++) {
       var s = tracks[k];
@@ -416,7 +446,7 @@ static class Program {
     }
     var input = new Thread(() => {
       try { while (Console.In.ReadLine() != null) { } } catch { }
-      Environment.Exit(0);
+      Environment.Exit(0); // Glint closed our stdin
     });
     input.IsBackground = true; input.Start();
 
@@ -454,7 +484,7 @@ static class Program {
           } catch { }
         }
       }
-      if (ms - lastDefaultCheck > 2500) {
+      if (ms - lastDefaultCheck > 2500) { // the default output / mic changed: follow it
         lastDefaultCheck = ms;
         try {
           foreach (var s in tracks) {
@@ -484,7 +514,7 @@ static class Program {
     IMMDeviceCollection col;
     var sb = new StringBuilder("[");
     string def = Source.DefaultId(en, false);
-    if (en.EnumAudioEndpoints(1, 1, out col) == 0 && col != null) {
+    if (en.EnumAudioEndpoints(1, 1, out col) == 0 && col != null) { // capture, active
       uint n; col.GetCount(out n);
       for (uint i = 0; i < n; i++) {
         IMMDevice d; if (col.Item(i, out d) != 0 || d == null) continue;
@@ -497,11 +527,13 @@ static class Program {
     return 0;
   }
 
+  // ── processes ──
+  // pid -> the title of its biggest-titled visible top-level window
   static Dictionary<uint, string> WindowPids() {
     var map = new Dictionary<uint, string>();
     Native.EnumWindows((h, l) => {
-      if (!Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true;
-      if ((Native.GetWindowLong(h, -20) & 0x80) != 0) return true;
+      if (!Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER: skip owned popups
+      if ((Native.GetWindowLong(h, -20) & 0x80) != 0) return true; // WS_EX_TOOLWINDOW
       int len = Native.GetWindowTextLength(h);
       if (len == 0) return true;
       var sb = new StringBuilder(len + 1); Native.GetWindowText(h, sb, len + 1);
@@ -531,7 +563,7 @@ static class Program {
       do {
         uint pid = e.th32ProcessID; if (pid == 0 || pid == 4) continue;
         string path = e.szExeFile, t = "", cmd = null;
-        IntPtr h = Native.OpenProcess(0x1000, false, pid);
+        IntPtr h = Native.OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
         if (h != IntPtr.Zero) {
           try {
             var name = new StringBuilder(1024); uint n = 1024;
@@ -550,6 +582,8 @@ static class Program {
     return 0;
   }
 
+  // ── which monitor (ddagrab output) is the game on ──
+  // the window in front: { pid, path, title, fullscreen, mon: {x,y,w,h} } (physical pixels)
   static int Foreground() {
     Native.SetProcessDPIAware();
     IntPtr h = Native.GetForegroundWindow();
@@ -568,6 +602,7 @@ static class Program {
       (hasMon ? ",\"mon\":{\"x\":" + mi.rcMonitor.L + ",\"y\":" + mi.rcMonitor.T + ",\"w\":" + (mi.rcMonitor.R - mi.rcMonitor.L) + ",\"h\":" + (mi.rcMonitor.B - mi.rcMonitor.T) + "}" : "") + "}");
     return 0;
   }
+  // adapter 0 (the one ffmpeg's D3D11 device + ddagrab use): {name, vendor, device, driver} - the encoder probe cache key
   static int Gpu() {
     object fo; Guid iid = new Guid("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
     string name = "", driver = ""; uint vendor = 0, device = 0;
@@ -576,7 +611,7 @@ static class Program {
       if (f.EnumAdapters(0, out ad) == 0 && ad != null) {
         DXGI_ADAPTER_DESC d;
         if (ad.GetDesc(out d) == 0) { name = d.Description; vendor = d.VendorId; device = d.DeviceId; }
-        Guid dev = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c"); long v;
+        Guid dev = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c"); long v; // IDXGIDevice -> the user-mode driver version
         if (ad.CheckInterfaceSupport(ref dev, out v) == 0) driver = ((v >> 48) & 0xffff) + "." + ((v >> 32) & 0xffff) + "." + ((v >> 16) & 0xffff) + "." + (v & 0xffff);
       }
     }
@@ -598,11 +633,12 @@ static class Program {
     }, IntPtr.Zero);
     int idx = 0; bool found = false, onAdapter = false;
     RECT mr = new RECT();
+    // the game's monitor, or (no window: "always record") the primary one
     IntPtr mon = best != IntPtr.Zero ? Native.MonitorFromWindow(best, 2) : Native.MonitorFromPoint(new Native.POINT(), 1);
     object fo; Guid iid = new Guid("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
     if (Native.CreateDXGIFactory1(ref iid, out fo) == 0) {
       var f = (IDXGIFactory)fo; IDXGIAdapter ad;
-      if (f.EnumAdapters(0, out ad) == 0 && ad != null) {
+      if (f.EnumAdapters(0, out ad) == 0 && ad != null) { // ffmpeg's default D3D11 device = adapter 0
         IDXGIOutput o;
         for (uint i = 0; ad.EnumOutputs(i, out o) == 0 && o != null; i++) {
           DXGI_OUTPUT_DESC d; o.GetDesc(out d);
@@ -612,6 +648,8 @@ static class Program {
       }
     }
     found = best != IntPtr.Zero;
+    // the game window itself: its client area on screen (what window capture records) + does it cover its monitor
+    // (fullscreen / borderless -> keep whole-monitor capture, the fastest path)
     string win = "";
     if (found) {
       RECT cr; Native.GetClientRect(best, out cr);

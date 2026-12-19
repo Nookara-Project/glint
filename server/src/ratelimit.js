@@ -1,11 +1,13 @@
+// Small in-memory fixed-window limiter (single process, so no shared store needed).
 function createLimiter({ windowMs, max }) {
-  const hits = new Map();
+  const hits = new Map(); // key -> { n, reset }
   const timer = setInterval(() => {
     const now = Date.now();
     for (const [k, v] of hits) if (v.reset <= now) hits.delete(k);
   }, Math.max(windowMs, 30_000));
   timer.unref();
   return {
+    // -> { ok, retryAfter }
     hit(key) {
       const now = Date.now();
       let e = hits.get(key);
@@ -17,6 +19,7 @@ function createLimiter({ windowMs, max }) {
   };
 }
 
+// "seen" set with expiry, for one-view-per-IP-per-clip
 function createSeen(ttlMs) {
   const m = new Map();
   const timer = setInterval(() => {
@@ -25,6 +28,7 @@ function createSeen(ttlMs) {
   }, 60_000);
   timer.unref();
   return {
+    // true the first time a key is seen within ttl
     first(key) {
       const now = Date.now();
       const exp = m.get(key);

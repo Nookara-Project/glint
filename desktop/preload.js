@@ -1,3 +1,4 @@
+// The app window's bridge to main (contextIsolation + sandbox: the page only gets these calls).
 const { contextBridge, ipcRenderer } = require('electron');
 const call = (ch, ...a) => ipcRenderer.invoke(ch, ...a);
 const on = ch => cb => { const f = (_e, v) => cb(v); ipcRenderer.on(ch, f); return () => ipcRenderer.removeListener(ch, f); };

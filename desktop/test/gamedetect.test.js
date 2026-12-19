@@ -10,7 +10,7 @@ const ember = require('../lib/vendor/games');
 
 test("the vendored detector is byte-identical to Ember's games.js", () => {
   const src = path.join(__dirname, '..', '..', '..', 'bonfire-desktop', 'lib', 'games.js');
-  if (!fs.existsSync(src)) return;
+  if (!fs.existsSync(src)) return; // (not on Nat's PC)
   const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
   assert.equal(sha(path.join(__dirname, '..', 'lib', 'vendor', 'games.js')), sha(src));
 });

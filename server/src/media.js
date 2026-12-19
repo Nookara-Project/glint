@@ -1,5 +1,7 @@
+// ffmpeg / ffprobe helpers. Every encode runs nice'd and through the single job queue in jobs.js.
 const { spawn } = require('child_process');
 
+// Peak RSS of the last finished child, in KB (polled from /proc; Linux only). Logged by jobs.js.
 let lastPeakKb = 0;
 
 function run(cfg, bin, args, { onLine, timeoutMs = 60 * 60_000 } = {}) {
@@ -8,6 +10,7 @@ function run(cfg, bin, args, { onLine, timeoutMs = 60 * 60_000 } = {}) {
     const cmd = cfg.nice ? 'nice' : bin;
     const argv = cfg.nice ? ['-n', String(cfg.nice), bin, ...args] : args;
     const p = spawn(cmd, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // if the cgroup runs out of memory, the kernel must pick ffmpeg, never the Node service (systemd OOMPolicy=continue)
     try { fs.writeFileSync(`/proc/${p.pid}/oom_score_adj`, '1000'); } catch {}
     let peak = 0;
     const poll = process.platform === 'linux' ? setInterval(() => {
@@ -39,6 +42,7 @@ function run(cfg, bin, args, { onLine, timeoutMs = 60 * 60_000 } = {}) {
   });
 }
 
+// memory-bounded decode / x264 settings (a 1440p60 encode with ffmpeg defaults peaked at 550 MB)
 const DEC = ['-nostdin', '-threads', '2'];
 const X264 = th => ['-threads', String(th), '-x264-params', 'rc-lookahead=10:sync-lookahead=0:lookahead-threads=1'];
 
@@ -47,6 +51,7 @@ async function probe(cfg, file) {
   const j = JSON.parse(out);
   const streams = j.streams || [];
   const v = streams.find(s => s.codec_type === 'video');
+  // mp4 drops `title` on audio streams; the label survives as handler_name (ignore muxer defaults)
   const DEFAULT_HANDLERS = /^(sound ?handler|sound media handler|core media audio|isomedia file produced.*|)$/i;
   const audio = streams.filter(s => s.codec_type === 'audio').map((s, i) => {
     const t = s.tags || {};
@@ -64,6 +69,7 @@ async function probe(cfg, file) {
   };
 }
 
+// muted ~720p seek-friendly video + one m4a per audio stream (one ffmpeg run), then a 10-frame filmstrip
 async function buildProxies(cfg, src, dir, info, onProgress) {
   const path = require('path');
   const args = ['-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1', ...DEC, '-i', src,
@@ -90,6 +96,7 @@ function progressParser(duration, onProgress) {
   };
 }
 
+// trim + crop + mix the enabled tracks into one AAC track. Stream-copies the video when nothing is trimmed or cropped.
 function renderArgs(cfg, src, out, { trim, tracks, duration, crop }) {
   const start = trim ? trim.start : 0;
   const end = trim ? trim.end : duration;
@@ -108,6 +115,8 @@ function renderArgs(cfg, src, out, { trim, tracks, duration, crop }) {
     else fc = fc.replace(/\[a0\]$/, '[aout]');
     args.push('-filter_complex', fc, '-map', '[aout]', '-c:a', 'aac', '-b:a', '160k');
   } else args.push('-an');
+  // re-encodes are capped at 1440p (memory + Nookara storage); the crop (source pixels) comes first, then the cap.
+  // Untrimmed, uncropped clips keep their stream as-is.
   if (reencode) {
     const vf = (crop ? [`crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}`] : []).concat("scale=-2:'min(1440,ih)'").join(',');
     args.push('-vf', vf, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', ...X264(cfg.ffThreads));

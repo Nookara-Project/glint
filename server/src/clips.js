@@ -1,3 +1,4 @@
+// Clip storage + validation + "is the Nookara media still there" logic + likes/comments. No HTTP in here.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -7,7 +8,7 @@ function newId(len = 10) {
   let out = '';
   while (out.length < len) {
     for (const b of crypto.randomBytes(len * 2)) {
-      if (b < 248) out += B62[b % 62];
+      if (b < 248) out += B62[b % 62]; // 248 = 62*4, no modulo bias
       if (out.length === len) break;
     }
   }
@@ -21,10 +22,12 @@ class BadInput extends Error {
 }
 
 const CTRL = /[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g;
+// strip control chars + collapse whitespace
 function cleanText(v, max) {
   if (typeof v !== 'string') return '';
   return v.replace(CTRL, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
+// like cleanText but keeps (at most double) line breaks
 function cleanMultiline(v) {
   if (typeof v !== 'string') return '';
   return v.replace(/\r\n?/g, '\n').split('\n').map(l => l.replace(CTRL, ' ').replace(/\s+/g, ' ').trim()).join('\n')
@@ -48,6 +51,8 @@ const MAGIC = {
 };
 const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 
+// trim {start,end} within [0, duration]; null/undefined = no trim
+// v1.1.8 crop {x, y, w, h} in SOURCE pixels: integers, even, inside the frame, w/h >= 64. null/undefined = no crop.
 function validateCrop(c, width, height) {
   if (c === undefined || c === null) return null;
   if (typeof c !== 'object') throw new BadInput('invalid_crop');
@@ -55,7 +60,7 @@ function validateCrop(c, width, height) {
   if (!v.every(n => Number.isInteger(n) && n % 2 === 0)) throw new BadInput('invalid_crop');
   const [x, y, w, h] = v;
   if (x < 0 || y < 0 || w < 64 || h < 64 || x + w > width || y + h > height) throw new BadInput('invalid_crop');
-  if (x === 0 && y === 0 && w === width && h === height) return null;
+  if (x === 0 && y === 0 && w === width && h === height) return null; // full frame = no crop
   return { x, y, w, h };
 }
 
@@ -86,6 +91,7 @@ function validateTracks(a) {
       enabled: t.enabled === undefined ? true : !!t.enabled,
       volume: Math.round(volume * 100) / 100,
     };
+    // v1.1.4 custom app tracks: {exe, name} + optional small PNG icon from the exe
     if (kind === 'app') {
       if (t.app !== undefined && t.app !== null) {
         if (typeof t.app !== 'object') throw new BadInput('invalid_audio_tracks');
@@ -121,6 +127,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     byUser: db.prepare(`${SEL} WHERE c.user_id = ? ORDER BY c.created_at DESC`),
     publicByUser: db.prepare(`${SEL} WHERE c.user_id = ? AND c.status = 'ok' AND c.visibility = 'public' ORDER BY c.created_at DESC LIMIT 200`),
     userViews: db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(views),0) AS v, COALESCE(SUM(likes),0) AS l FROM clips WHERE user_id = ? AND status = 'ok' AND visibility = 'public'`),
+    // conditional on the URL we actually checked, and never while a publish is swapping the media
     markGone: db.prepare(`UPDATE clips SET status='gone', gone_at=@now, last_checked=@now WHERE id=@id AND status='ok' AND video_url=@url AND job_status!='rendering'`),
     revive: db.prepare(`UPDATE clips SET status='ok', gone_at=NULL, last_checked=? WHERE id = ? AND status='gone'`),
     checked: db.prepare(`UPDATE clips SET last_checked=? WHERE id = ?`),
@@ -210,6 +217,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return out;
   }
 
+  // list serialisation with the viewer's likes in one query
   function serializeMany(rows, viewer, opts = {}) {
     let likedSet = null;
     if (viewer && rows.length) {
@@ -224,6 +232,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     if (!b || typeof b !== 'object') throw new BadInput('bad_body');
     let videoUrl = typeof b.videoUrl === 'string' ? b.videoUrl.trim() : '';
     if (videoUrl.startsWith(cfg.legacyPublic + '/')) videoUrl = cfg.veloraPublic + videoUrl.slice(cfg.legacyPublic.length);
+    // a plain file name under the home prefix (nookara.cc/uploads/videos/) or the CDN's (cdn.nookara.cc/uploads/videos/)
     if (videoUrl.length > 300 || !velora.parseMedia(videoUrl)) {
       throw new BadInput('invalid_video_url');
     }
@@ -248,7 +257,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
       thumb = d.buf;
     }
 
-    let icon = null;
+    let icon = null; // { buf, ext } | { url }
     if (b.gameIcon !== undefined && b.gameIcon !== null && b.gameIcon !== '') {
       if (typeof b.gameIcon === 'string' && b.gameIcon.startsWith('data:')) {
         const d = decodeDataUrl(b.gameIcon, ['image/png', 'image/jpeg', 'image/webp'], 128 * 1024);
@@ -261,6 +270,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return { videoUrl, title, game, durationSec: Math.round(durationSec * 100) / 100, width, height, visibility, thumb, icon, trim, audioTracks, crop };
   }
 
+  // POST /clips/:id/replace body (desktop-rendered final mp4)
   function validateReplace(b) {
     if (!b || typeof b !== 'object') throw new BadInput('bad_body');
     const visibility = b.visibility === undefined ? 'public' : b.visibility;
@@ -280,16 +290,18 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return 'icon:' + name;
   }
 
+  // ---- operations ---------------------------------------------------------------------------------------------
   async function create(user, token, ip, body) {
     const v = validateCreate(body);
+    // the posted video must be one of the caller's own Nookara uploads (fresh list: it was probably uploaded seconds ago)
     const uploads = await velora.mediaList(token, ip, { fresh: true });
-    const media = uploads.find(u => u && u.type === 'video' && velora.sameMedia(u.url, v.videoUrl));
+    const media = uploads.find(u => u && u.type === 'video' && velora.sameMedia(u.url, v.videoUrl)); // by /uploads/videos/<file>: nookara.cc and cdn.nookara.cc name one file
     if (!media) throw new BadInput('media_not_found', 400);
     const mediaId = Number(media.id);
 
     const existing = q.byMedia.get(mediaId);
     if (existing) {
-      if (existing.user_id !== user.id) throw new BadInput('media_not_found', 400);
+      if (existing.user_id !== user.id) throw new BadInput('media_not_found', 400); // can't happen (media is per-user), but never leak
       return { id: existing.id, url: `${cfg.publicBase}/c/${existing.id}`, existing: true };
     }
 
@@ -315,9 +327,10 @@ function createClips({ db, cfg, velora, signer, log = console }) {
   }
 
   const inflight = new Map();
+  // HEAD the media if the last check is older than headTtl. Returns the (possibly updated) row, or null if gone.
   async function fresh(row) {
     if (!row || row.status !== 'ok') return null;
-    if (row.job_status === 'rendering') return row;
+    if (row.job_status === 'rendering') return row; // media is being swapped: trust the row
     if (Date.now() - row.last_checked < cfg.headTtlMs) return row;
     const key = `${row.id}|${row.video_url}`;
     let p = inflight.get(key);
@@ -330,12 +343,13 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     if (state === 'gone') {
       const r = q.markGone.run({ now, id: row.id, url: row.video_url });
       if (r.changes) { log.info?.(`[glint] clip ${row.id} media gone (HEAD)`); return null; }
-      return fresh(getRow(row.id));
+      return fresh(getRow(row.id)); // the row changed under us (publish swap): look again
     }
     if (state === 'ok') { q.checked.run(now, row.id); row.last_checked = now; }
     return row;
   }
 
+  // public/unlisted clip (or the viewer's own draft) that still has its media. -> row | null
   async function getVisible(id, viewer) {
     const row = getRow(id);
     if (!row) return null;
@@ -347,7 +361,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     const row = getRow(id);
     if (!row || row.status !== 'ok') throw new BadInput('not_found', 404);
     if (row.user_id !== user.id) {
-      if (row.visibility === 'draft') throw new BadInput('not_found', 404);
+      if (row.visibility === 'draft') throw new BadInput('not_found', 404); // drafts don't exist for anyone else
       throw new BadInput('forbidden', 403);
     }
     return row;
@@ -364,7 +378,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
       sets.push('title=@title'); args.title = t;
     }
     if (body.visibility !== undefined && body.visibility !== row.visibility) {
-      if (body.visibility === 'draft' || row.visibility === 'draft') throw new BadInput('use_publish');
+      if (body.visibility === 'draft' || row.visibility === 'draft') throw new BadInput('use_publish'); // drafts go live through /publish
       if (body.visibility !== 'public' && body.visibility !== 'unlisted') throw new BadInput('invalid_visibility');
       sets.push('visibility=@visibility'); args.visibility = body.visibility;
     } else if (body.visibility !== undefined && !['public', 'unlisted', 'draft'].includes(body.visibility)) throw new BadInput('invalid_visibility');
@@ -384,6 +398,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
         const cur = tracksOf(row);
         let merged;
         if (cur && cur.length) {
+          // only enabled/volume are edit state; kind/label belong to the recording
           merged = cur.map(c => { const n = incoming.find(x => x.index === c.index); return n ? { ...c, enabled: n.enabled, volume: n.volume } : c; });
         } else merged = incoming;
         sets.push('audio_tracks=@at'); args.at = JSON.stringify(merged);
@@ -412,13 +427,14 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     if (row.job_status === 'rendering') throw new BadInput('rendering', 409);
     let mediaDeleted = false;
     if (media) {
-      await velora.deleteMedia(token, ip, row.media_id);
+      await velora.deleteMedia(token, ip, row.media_id); // throws (and keeps the clip) if Nookara refuses
       mediaDeleted = true;
     }
     purge(id);
     return { ok: true, mediaDeleted };
   }
 
+  // owner's clips (drafts included), reconciled against their Nookara uploads
   async function mine(user, token, ip) {
     rememberUser(user);
     let uploads = null;
@@ -430,8 +446,10 @@ function createClips({ db, cfg, velora, signer, log = console }) {
       const have = new Set(uploads.filter(u => u && u.type === 'video').map(u => Number(u.id)));
       const now = Date.now();
       for (const r of rows) {
+        // skip anything a publish job touched since that list was fetched (its media id just changed)
         if (r.job_status === 'rendering' || (r.job_updated && r.job_updated >= fetchedAt - 60_000)) continue;
         if (r.status === 'ok' && !have.has(r.media_id)) {
+          // an app token only lists what the Glint app uploaded, so not being listed isn't enough: the file has to be gone too
           if (await velora.headMedia(r.video_url) !== 'gone') continue;
           if (q.markGone.run({ now, id: r.id, url: r.video_url }).changes) { r.status = 'gone'; log.info?.(`[glint] clip ${r.id} media gone (reconcile)`); }
         } else if (r.status === 'gone' && have.has(r.media_id)) { q.revive.run(now, r.id); r.status = 'ok'; }
@@ -455,6 +473,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
       args.s = `%${escLike(s)}%`;
       args.exact = s.toLowerCase();
       args.prefix = `${escLike(s.toLowerCase())}%`;
+      // exact game / uploader matches first, then prefix matches, then anything containing the text
       rank = `CASE WHEN c.game_key = @exact OR LOWER(u.username) = @exact THEN 0
         WHEN c.game_key LIKE @prefix ESCAPE '\\' OR LOWER(u.username) LIKE @prefix ESCAPE '\\' OR LOWER(c.title) LIKE @prefix ESCAPE '\\' THEN 1 ELSE 2 END, `;
     }
@@ -467,6 +486,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return { clips: serializeMany(rows.slice(0, limit), viewer), nextCursor: more ? String(offset + limit) : null };
   }
 
+  // per-game numbers for the clip viewer's game card
   function gameStats(gameKey) {
     const r = db.prepare(`SELECT COUNT(*) AS clips, COALESCE(SUM(views),0) AS views, COALESCE(SUM(likes),0) AS likes FROM clips
       WHERE status='ok' AND visibility='public' AND game_key = ?`).get(String(gameKey).toLowerCase());
@@ -501,6 +521,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return { clips: serializeMany(rows, viewer), clipCount: st.n, totalViews: st.v, totalLikes: st.l };
   }
 
+  // ---- likes + comments ---------------------------------------------------------------------------------------
   function isLiked(id, user) { return !!(user && q.liked.get(id, user.id)); }
 
   function setLike(user, row, on) {
@@ -509,6 +530,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return { liked: on, likes: r ? r.likes : 0 };
   }
 
+  // GET /me/likes: clips the user liked, newest like first (only ones that still exist and aren't drafts)
   function likedBy(user, cursor) {
     let offset = parseInt(cursor, 10);
     if (!Number.isFinite(offset) || offset < 0 || offset > 100000) offset = 0;
@@ -566,6 +588,7 @@ function createClips({ db, cfg, velora, signer, log = console }) {
     return { ok: true };
   }
 
+  // periodic: HEAD every live clip not checked for a while; purge long-gone rows
   async function sweep() {
     const cutoff = Date.now() - cfg.headTtlMs;
     const batch = q.sweepBatch.all(cutoff);

@@ -1,8 +1,11 @@
+// Server-rendered HTML shells. The page body is drawn by web/app.js from the inlined boot JSON; the server's job is
+// the right status code + OpenGraph / Twitter player meta so share links embed in Discord / Ember.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// JSON safe to sit inside <script type="application/json">
 const jsonForHtml = o => JSON.stringify(o).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
 const FAVICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#9d8ad1"/><path d="M11 8v16l13-8z" fill="#16141c"/><path d="M25 5v4M23 7h4" stroke="#16141c" stroke-width="2"/></svg>`;
@@ -59,6 +62,7 @@ function create(cfg) {
       ['name', 'twitter:player:stream:content_type', vt],
       ['name', 'description', desc],
     ];
+    // Ember custom embed (names are part of the contract)
     m.push(['name', 'glint:id', c.id], ['name', 'glint:title', c.title], ['name', 'glint:user', c.user.username],
       ['name', 'glint:user_avatar', c.user.avatar || ''], ['name', 'glint:game', c.game], ['name', 'glint:game_icon', c.gameIcon || ''],
       ['name', 'glint:duration', c.durationSec], ['name', 'glint:video', c.videoUrl], ['name', 'glint:thumb', c.thumbnail || ''],

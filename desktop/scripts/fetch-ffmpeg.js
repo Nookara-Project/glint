@@ -1,3 +1,7 @@
+// The bundled ffmpeg: a PINNED gyan.dev build (ffmpeg 9.0.2 "essentials" - has ddagrab, h264_nvenc / h264_amf /
+// h264_qsv, libx264, libmp3lame). Downloaded once into vendor/ffmpeg/ffmpeg.exe (gitignored) and checked against the
+// zip's sha256; electron-builder ships it as resources/ffmpeg/ffmpeg.exe.
+//   node scripts/fetch-ffmpeg.js
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -23,6 +27,7 @@ const stampFile = path.join(dir, 'VERSION');
     fs.writeFileSync(zip, Buffer.from(await r.arrayBuffer()));
   }
   if (sha(zip) !== SHA256) { fs.rmSync(zip, { force: true }); throw new Error('ffmpeg zip sha256 mismatch'); }
+  // Windows 10+ ships bsdtar, which reads zips
   const tmp = path.join(root, 'vendor', 'ffmpeg-extract');
   fs.rmSync(tmp, { recursive: true, force: true });
   fs.mkdirSync(tmp, { recursive: true });

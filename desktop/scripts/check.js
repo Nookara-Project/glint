@@ -1,3 +1,4 @@
+// node --check every JS file Glint ships or runs (syntax only; one process at a time)
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');

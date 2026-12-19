@@ -11,7 +11,9 @@
   var ACCENT_KEY = 'glint_accent';
   var DEFAULT_ACCENT = '#9d8ad1';
 
+  // ------------------------------------------------------------------ icons (lucide, rx removed: square house style)
   var ICONS = {
+    activity: '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
     search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
     flag: '<path d="M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528"/>',
     film: '<rect width="18" height="18" x="3" y="3"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>',
@@ -75,6 +77,7 @@
     return span.firstChild;
   }
 
+  // ------------------------------------------------------------------ dom helper (no innerHTML for data)
   function h(tag, attrs) {
     var el = document.createElement(tag);
     if (attrs) for (var k in attrs) {
@@ -96,6 +99,7 @@
   }
   function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
 
+  // ------------------------------------------------------------------ formatting
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function fmtDur(s) {
     s = Math.max(0, Math.round(Number(s) || 0));
@@ -140,6 +144,7 @@
     return name + ' (' + w + 'x' + hgt + ')';
   }
 
+  // ------------------------------------------------------------------ accent
   function hexRgb(hex) {
     var m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || '');
     return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : null;
@@ -156,6 +161,7 @@
   function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   applyAccent(load(ACCENT_KEY), false);
 
+  // ------------------------------------------------------------------ api
   var me = null;
   function token() { return load(TOKEN_KEY); }
   function api(method, path, body) {
@@ -164,10 +170,11 @@
     if (t) headers.Authorization = 'Bearer ' + t;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     return fetch(BASE + '/api' + path, { method: method, headers: headers, body: body !== undefined ? JSON.stringify(body) : undefined })
+      .catch(function () { var e = new Error('server_down'); e.status = 0; throw e; })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (data) {
           if (r.status === 401 && t) { signOutLocal(); }
-          if (!r.ok) { var e = new Error(data.error || ('http_' + r.status)); e.status = r.status; e.data = data; throw e; }
+          if (!r.ok) { var e = new Error(data.error || (r.status >= 500 ? 'server_down' : 'http_' + r.status)); e.status = r.status; e.data = data; throw e; }
           return data;
         });
       });
@@ -178,6 +185,7 @@
     forbidden: 'You can\'t do that.',
     not_found: 'That clip no longer exists.',
     media_delete_failed: 'Nookara would not delete the video. The clip was kept - try again.',
+    server_down: 'Glint can\'t be reached right now. Try again in a bit.',
     velora_unreachable: 'Nookara is not answering right now. Try again in a bit.',
     invalid_title: 'The title cannot be empty.',
     invalid_trim: 'The trim range is not valid.',
@@ -198,6 +206,7 @@
     reauth_upload: 'Publishing needs upload permission on your Nookara sign-in. Sign in again, then publish.',
     upload_forbidden: 'Nookara refused the upload for this sign-in. Sign in again, then publish.'
   };
+  // old web sign-ins only had profile access - offer a fresh sign-in (needs a click so the popup isn't blocked)
   function reauthPrompt(code) {
     modal({
       title: 'Sign in again to publish', icon: 'logIn',
@@ -209,16 +218,20 @@
     });
   }
   function isReauth(e) { var c = typeof e === 'string' ? e : e && e.message; return c === 'reauth_upload' || c === 'upload_forbidden'; }
+  // link to the public status page with Glint's dropdown open
+  function stLink() { return h('a', { class: 'stlink', href: 'https://ikelene.net/status/?s=nookara-glint', target: '_blank', rel: 'noopener' }, icon('activity', 'i-sm'), 'Status page'); }
   function errText(e) { var c = typeof e === 'string' ? e : e && e.message; return ERRORS[c] || 'Something went wrong (' + (c || 'error') + ').'; }
 
+  // ------------------------------------------------------------------ toasts / modals
   var toastBox = null;
   function toast(msg, err, action) {
     if (!toastBox) { toastBox = h('div', { class: 'toasts', 'aria-live': 'polite' }); document.body.appendChild(toastBox); }
-    var t = h('div', { class: 'toast' + (err ? ' err' : '') + (action ? ' has-act' : '') }, icon(err ? 'alert' : 'check', 'i-sm'), h('span', { text: msg }));
+    var down = err && msg === ERRORS.server_down;
+    var t = h('div', { class: 'toast' + (err ? ' err' : '') + (action || down ? ' has-act' : '') }, icon(err ? 'alert' : 'check', 'i-sm'), h('span', { text: msg }), down ? stLink() : null);
     function gone() { t.classList.add('out'); setTimeout(function () { t.remove(); }, 240); }
     if (action) t.appendChild(h('button', { class: 'toast-act', onclick: function () { action.fn(); gone(); } }, action.icon ? icon(action.icon, 'i-sm') : null, action.label));
     toastBox.appendChild(t);
-    setTimeout(gone, action ? 5200 : 3200);
+    setTimeout(gone, down ? 9000 : action ? 5200 : 3200);
   }
   function modal(opts) {
     var ov = h('div', { class: 'overlay', role: 'dialog', 'aria-modal': 'true' });
@@ -246,6 +259,7 @@
     });
   }
 
+  // ------------------------------------------------------------------ sign-in (Nookara ext-code popup)
   var signingIn = false;
   function signIn() {
     if (signingIn) return;
@@ -260,6 +274,7 @@
     });
     function done() { window.removeEventListener('message', onGrant); }
     var code = null;
+    // the Nookara window hands over a one-time grant (only this address can receive it), which swaps for the token
     function onGrant(ev) {
       if (cancelled || ev.origin !== VELORA || !ev.data || ev.data.type !== 'nookara_app_grant' || ev.data.code !== code) return;
       done();
@@ -285,7 +300,7 @@
         if (popup && !popup.closed) popup.location.href = url; else popup = window.open(url, 'glint-velora-signin', 'width=500,height=740');
         if (!popup) { closeModal(); toast('Allow pop-ups for this site to sign in.', true); return; }
         var started = Date.now();
-        (function watch() {
+        (function watch() { // closed the window without finishing, or the code ran out
           if (cancelled || !code) return;
           fetch(VELORA + '/auth/ext-code/status?code=' + encodeURIComponent(d.code))
             .then(function (r) { return r.json().then(function (j) { return { status: r.status, j: j }; }); })
@@ -314,6 +329,7 @@
       .catch(function () { me = null; renderNav(); return null; });
   }
 
+  // ------------------------------------------------------------------ shared bits
   function avatar(user, size) {
     var cls = 'avatar avatar-' + size;
     if (user && user.avatar) return h('img', { class: cls, src: user.avatar, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer' });
@@ -366,7 +382,7 @@
     return g;
   }
   function empty(iconName, title, text, action) {
-    return h('div', { class: 'empty-state' }, icon(iconName, 'i-xl'), h('h3', { text: title }), text ? h('p', { text: text }) : null, action || null);
+    return h('div', { class: 'empty-state' }, icon(iconName, 'i-xl'), h('h3', { text: title }), text ? h('p', { text: text }) : null, text === ERRORS.server_down ? stLink() : null, action || null);
   }
   function footer() {
     return h('footer', { class: 'footer' },
@@ -374,6 +390,7 @@
       h('a', { href: VELORA, target: '_blank', rel: 'noopener' }, 'nookara.cc'),
       link(BASE + '/download', {}, 'Get the app'));
   }
+  // http(s) links only, as text nodes + nofollow anchors (never innerHTML)
   function linkified(text) {
     var out = [], re = /https?:\/\/[^\s<>"']+/g, last = 0, m;
     while ((m = re.exec(text))) {
@@ -434,8 +451,9 @@
     }
   }
 
+  // ------------------------------------------------------------------ pages
   var app = document.getElementById('app');
-  var pageToken = 0;
+  var pageToken = 0; // bumps on every navigation so stale fetches don't paint
   var cleanups = [];
   function onLeave(fn) { cleanups.push(fn); }
   function leave() { var c = cleanups; cleanups = []; c.forEach(function (f) { try { f(); } catch (e) {} }); }
@@ -572,6 +590,7 @@
     refresh(true);
   }
 
+  // ---- clip (viewer, or the editor for the owner's draft)
   function pageClip(id, clip) {
     var my = ++pageToken;
     clear(app); enter();
@@ -598,6 +617,7 @@
       if (busy) return;
       busy = true;
       var on = !c.liked;
+      // optimistic
       c.liked = on; c.likes = Math.max(0, (c.likes || 0) + (on ? 1 : -1));
       paint(on);
       api(on ? 'PUT' : 'DELETE', '/clips/' + c.id + '/like').then(function (d) { c.liked = d.liked; c.likes = d.likes; paint(false); })
@@ -647,6 +667,7 @@
       owner ? ownerPanel(c, titleEl) : null,
       commentsSection(c));
 
+    // right panel: uploader, game, this clip
     var us = c.uploaderStats || {}, gs = c.gameStats || {};
     var viewsB = h('b', { text: fmtNum(c.views) });
     var uploader = h('section', { class: 'vcard', style: validColor(c.user.color) ? { '--uc': c.user.color } : null },
@@ -685,6 +706,7 @@
     app.appendChild(h('div', { class: 'viewer' }, mainCol, side));
     app.appendChild(footer());
 
+    // keep the like count in the facts card in step with the button
     actions.firstChild.addEventListener('click', function () { setTimeout(function () { likesB.textContent = fmtNum(c.likes || 0); }, 0); });
 
     if (!c.uploaderStats) api('GET', '/clips/' + c.id + '?expand=1').then(function (x) {
@@ -783,7 +805,7 @@
         }
       });
     }
-    loadPage().catch(function () { list.appendChild(h('p', { class: 'page-sub', text: 'Comments could not be loaded.' })); });
+    loadPage().catch(function (e) { list.appendChild(h('p', { class: 'page-sub', text: 'Comments could not be loaded. ' }, e && e.message === 'server_down' ? stLink() : null)); });
     return box;
   }
 
@@ -843,7 +865,9 @@
     });
   }
 
+  // ---- draft editor
   var KIND_ICON = { game: 'gamepad', mic: 'mic', discord: 'headphones', fluxer: 'headphones', ember: 'headphones', desktop: 'monitor', other: 'audioLines' };
+  // brand logos for voice-chat sources (web/static/apps, served at /assets/apps/)
   var APP_IMG = { discord: 'discord.svg', fluxer: 'fluxer.png', ember: 'ember.png' };
   function kindIcon(t) {
     if (t.kind === 'app') return t.icon && t.icon.indexOf('data:image/png;base64,') === 0 ? h('img', { src: t.icon, alt: '' }) : icon('appWindow');
@@ -853,6 +877,7 @@
   var PHASES = ['queued', 'downloading', 'rendering', 'uploading', 'finishing'];
   var PHASE_TEXT = { queued: 'Waiting for a free slot', downloading: 'Fetching your draft', rendering: 'Rendering the clip', uploading: 'Uploading to Nookara', finishing: 'Finishing up' };
 
+  // ---- fullscreen publishing view: progress -> completion flourish -> share dialog (mirrors the desktop app's upload view)
   var PV_STAGE = {
     queued: ['clock', 'Queued'], downloading: ['download', 'Downloading'], rendering: ['film', 'Rendering'],
     uploading: ['upload', 'Uploading'], finishing: ['sparkles', 'Publishing']
@@ -865,6 +890,7 @@
     var root = h('div', { class: 'pv', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Publishing ' + o.title });
     var inner = h('div', { class: 'pv-in enter' });
     var closeBtn = h('button', { class: 'btn btn-ghost btn-icon pv-x', 'aria-label': 'Close (publishing continues)', title: 'Close (Esc)' }, icon('x'));
+    // preview: looping muted proxy of the trimmed range, else the thumbnail
     var media = h('div', { class: 'pv-media' });
     var vid = null;
     if (o.proxy && o.proxy.video) {
@@ -887,6 +913,7 @@
     var head = h('div', { class: 'pv-head' }, kick, h('h2', { text: o.title }),
       h('div', { class: 'pv-meta' }, gameIcon(), h('span', { text: c.game }), visTag, o.tracks.length ? trackIcons : null));
 
+    // progress block
     var lblSpan = h('span', {}), ico = h('span', { class: 'pv-ico' });
     var fill = h('i', {});
     var bar = h('div', { class: 'pv-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' }, fill);
@@ -936,6 +963,7 @@
       bar.setAttribute('aria-valuenow', String(counted ? pct : 0));
       bar.setAttribute('aria-valuetext', lblSpan.textContent);
       pos.textContent = p.phase === 'queued' && p.position ? 'Queue position ' + p.position : '';
+      // ETA from this stage's rate (rendering / uploading report real percentages)
       var dt = (Date.now() - stageT0) / 1000, dp = pct - stageP0;
       eta.textContent = counted && dp >= 3 && dt > 1.5 ? 'About ' + fmtClock(dt / dp * (100 - pct)) + ' left' : '';
     }
@@ -1018,7 +1046,7 @@
       try { prevFocus && prevFocus.focus(); } catch (e) {}
     }
     function close() {
-      if (finished) { teardown(); o.onDone(c); return; }
+      if (finished) { teardown(); o.onDone(c); return; } // closing the share dialog = done
       teardown(); o.onClose();
     }
     return { progress: progress, done: done, fail: fail, isOpen: function () { return open; }, destroy: teardown };
@@ -1038,7 +1066,7 @@
     add(layer, shade.concat(box));
     stage.style.position = 'relative';
     stage.appendChild(layer);
-    var rect = { x: 0, y: 0, w: 1, h: 1, s: 1 };
+    var rect = { x: 0, y: 0, w: 1, h: 1, s: 1 }; // letterboxed video area inside the stage, in css px; s = css px per source px
     function measure() {
       var sr = stage.getBoundingClientRect(), vr = video.getBoundingClientRect();
       if (!vr.width || !vr.height) return;
@@ -1072,6 +1100,7 @@
       crop = c; paint();
       if (!quiet) onChange(crop);
     }
+    // largest rect of ratio r centred on the current crop's centre that fits the frame
     function fitAspect(r) {
       var c = crop || full(), cx = c.x + c.w / 2, cy = c.y + c.h / 2;
       var w = srcW, hh = w / r;
@@ -1094,12 +1123,12 @@
       if (!drag.corner) n = { x: Math.max(0, Math.min(srcW - c0.w, c0.x + dx)), y: Math.max(0, Math.min(srcH - c0.h, c0.y + dy)), w: c0.w, h: c0.h };
       else {
         var west = drag.corner.indexOf('w') >= 0, north = drag.corner.indexOf('n') >= 0;
-        var ax = west ? c0.x + c0.w : c0.x, ay = north ? c0.y + c0.h : c0.y;
+        var ax = west ? c0.x + c0.w : c0.x, ay = north ? c0.y + c0.h : c0.y; // the fixed (opposite) corner
         var px = Math.max(0, Math.min(srcW, (west ? c0.x : c0.x + c0.w) + dx)), py = Math.max(0, Math.min(srcH, (north ? c0.y : c0.y + c0.h) + dy));
         var w = Math.max(64, Math.abs(px - ax)), hh = Math.max(64, Math.abs(py - ay));
         if (aspect) {
           if (w / hh > aspect) w = hh * aspect; else hh = w / aspect;
-          var maxW = west ? ax : srcW - ax, maxH = north ? ay : srcH - ay;
+          var maxW = west ? ax : srcW - ax, maxH = north ? ay : srcH - ay; // stay inside the frame
           if (w > maxW) { w = maxW; hh = w / aspect; }
           if (hh > maxH) { hh = maxH; w = hh * aspect; }
         }
@@ -1219,6 +1248,7 @@
     }
     function trackState(i) { for (var k = 0; k < st.tracks.length; k++) if (st.tracks[k].index === i) return st.tracks[k]; return null; }
 
+    // ---- timeline
     var track, dimL, dimR, sel, hIn, hOut, headEl, tIn, tOut, tLen;
     function drawTimeline(strip) {
       clear(tl);
@@ -1243,6 +1273,7 @@
       bindTimeline();
       paintTimeline();
     }
+    // ---- crop controls
     var cropBar = h('div', { class: 'crop-bar' });
     var cropAspect = 'free';
     function drawCropBar() {
@@ -1323,6 +1354,7 @@
       });
     }
 
+    // ---- tracks
     function drawTracks() {
       while (tracksPanel.children.length > 1) tracksPanel.removeChild(tracksPanel.lastChild);
       if (!st.tracks.length) { tracksPanel.appendChild(h('p', { class: 'page-sub', style: { padding: '14px' }, text: 'This clip has no audio.' })); return; }
@@ -1355,6 +1387,7 @@
       });
     }
 
+    // ---- actions / publish
     var failedError = c.status === 'failed' ? c.error : null;
     function payload() {
       return { title: (st.title || '').trim() || c.title, trim: st.trim, crop: st.crop, audioTracks: st.tracks.map(function (t) { return { index: t.index, enabled: t.enabled, volume: t.volume }; }) };
@@ -1390,7 +1423,7 @@
         seg, pub)]);
     }
     var rendering = false;
-    var view = null;
+    var view = null; // the fullscreen publishing view (open while the job runs, then the share dialog)
     function openView() {
       if (view && view.isOpen()) return view;
       view = publishView({
@@ -1597,6 +1630,7 @@
     app.appendChild(footer());
   }
 
+  // ---- download
   function pageDownload(boot) {
     setTitle('Download');
     ++pageToken;
@@ -1629,6 +1663,7 @@
     app.appendChild(footer());
   }
 
+  // ---- 404 / error
   function page404(kind) {
     ++pageToken;
     setTitle('Not found');
@@ -1650,6 +1685,7 @@
       h('div', { class: 'row' }, h('button', { class: 'btn btn-primary', onclick: function () { location.reload(); } }, 'Try again'), link(BASE + '/', { class: 'btn btn-ghost' }, 'Browse clips')))));
   }
 
+  // ------------------------------------------------------------------ router
   var bootUsed = false;
   function go(href, replace) {
     if (replace) history.replaceState(null, '', href); else history.pushState(null, '', href);
@@ -1667,6 +1703,7 @@
     renderNav();
     var m;
     if (boot && boot.page === '404') {
+      // a draft looks like a 404 to the server; the owner's browser asks the API with its token
       if (boot.draftCandidate && token()) return pageClip(boot.draftCandidate, null);
       return page404(boot.kind);
     }
@@ -1687,6 +1724,7 @@
   var firstBoot = BOOT;
   var needsMe = !!token() && (firstBoot.page === '404' && firstBoot.draftCandidate || /\/(c|u)\/|\/liked$/.test(location.pathname));
   if (needsMe) {
+    // owner-only bits (drafts, owner controls, like state) need to know who is signed in before the first paint
     loadMe().then(function () { route(); });
   } else {
     route();

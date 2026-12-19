@@ -1,3 +1,11 @@
+// Toasts over the game: a small transparent, click-through, always-on-top window in a corner of the monitor being
+// recorded (same window recipe as Ember's in-game overlay: no focus, not in Alt+Tab, no mouse hook). It's excluded from
+// screen capture (setContentProtection -> WDA_EXCLUDEFROMCAPTURE), so toasts never end up in the next clip.
+//
+// The window is kept WARM while recording (created, loaded, positioned, hidden) and the clip sound is preloaded into
+// it, so the "Clip captured" toast + sound appear the instant the hotkey is pressed - before any ffmpeg work. The toast
+// is then updated in place ("Clip saved" / an error) when the file is ready.
+// Limits: shows over windowed / borderless games; exclusive fullscreen hides it (the sound still plays).
 const { BrowserWindow, screen } = require('electron');
 const path = require('path');
 
@@ -38,6 +46,7 @@ function send(msg) {
   }
   win.webContents.send('overlay:toast', msg);
 }
+// rect = the recorded monitor in physical pixels ({x,y,w,h} from glint-helper) -> Electron's display
 function place(rect, corner) {
   if (!win || win.isDestroyed()) return;
   lastRect = rect || lastRect; lastCorner = corner || lastCorner;
@@ -52,6 +61,7 @@ function place(rect, corner) {
   if (cur.x !== nb.x || cur.y !== nb.y) win.setBounds(nb);
 }
 
+// keep the window loaded while recording (instant toasts); let it go a minute after
 function warm(rect, corner) {
   warmWanted = true;
   clearTimeout(idleTimer);
@@ -64,11 +74,16 @@ function cool() {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => { if (!warmWanted && win && !win.isDestroyed()) win.destroy(); }, 60000);
 }
+// the clip sound, preloaded in the page: { src (relative 'sounds/x.wav' or glint-media://sound/custom), volume } | null
 function setSound(cfg) {
   soundCfg = cfg;
   if (win && !win.isDestroyed() && ready) win.webContents.send('overlay:sound', cfg);
 }
 
+/**
+ * toast({ id, kind: 'captured'|'saved'|'error'|'info'|'game', title, game, icon, length, detail, show, sound (bool), rect, corner, accent })
+ * The same id again updates that toast in place (captured -> saved).
+ */
 function toast(t) {
   if (!t.show && !t.sound) return;
   ensure();

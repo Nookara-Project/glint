@@ -1,3 +1,4 @@
+// lets lib/ modules that require('electron') load under plain node --test
 const Module = require('module');
 const os = require('os');
 const orig = Module._load;

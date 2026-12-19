@@ -75,7 +75,7 @@ test('size estimate (duration x bitrate) and the saving vs the original', () => 
   assert.ok(Math.abs(t.bytes - e.bytes / 2) < 1e5);
   assert.ok(Math.abs(t.originalBytes - 157830293 / 2) < 10);
   const d = c.estimate({ preset: 'balanced', source: SRC, duration: 61, trim: { in: 0, out: 10 }, fileSize: 157830293, audioTrackCount: 3, draft: true });
-  assert.ok(d.bytes > e.bytes);
+  assert.ok(d.bytes > e.bytes); // full length + 3 audio tracks
   const o = c.estimate({ preset: 'original', source: SRC, duration: 61, trim: null, fileSize: 1000 });
   assert.deepEqual([o.bytes, o.saves], [1000, 0]);
   assert.deepEqual(c.cleanCustom({ maxH: 999, fps: 144, quality: 500, audioK: 1 }), { maxH: 1080, fps: 60, quality: 100, audioK: 128 });

@@ -1,3 +1,6 @@
+// Self-update: https://clips.nookara.cc/download/latest.json = { version, url, sha256, size, notes } (CONTRACT.md).
+// A newer version downloads in the background, is checked against its sha256, then installs silently (NSIS /S) when
+// you click "Restart to update" - or when Glint quits.
 const { app } = require('electron');
 const fs = require('fs');
 const os = require('os');
@@ -60,6 +63,7 @@ class Updater {
     return this.state;
   }
   start() { setTimeout(() => this.check(false), 15000); setInterval(() => this.check(false), EVERY); }
+  // silent install (electron-builder NSIS /S); relaunch = start Glint again afterwards (--force-run)
   run(relaunch) {
     if (!this.ready) return false;
     spawn(this.ready.file, relaunch ? ['/S', '--force-run'] : ['/S'], { detached: true, stdio: 'ignore' }).unref();

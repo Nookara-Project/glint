@@ -56,6 +56,7 @@
   <div class="sweep"></div><div class="flash"></div><div class="prog"></div>
 </div>
 <script>
+  // lucide "aperture" (captured) / "circle-check" / "circle-alert" / "info" / "gamepad-2"
   const sv = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const ICONS = {
     captured: sv('<circle cx="12" cy="12" r="10"/><path d="m14.31 8 5.74 9.94"/><path d="M9.69 8h11.48"/><path d="m7.38 12 5.74-9.94"/><path d="M9.69 16 3.95 6.06"/><path d="M14.31 16H2.83"/><path d="m16.62 12-5.74 9.94"/>'),
@@ -67,6 +68,8 @@
   };
   const el = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  // the clip sound, decoded ahead of time so playback starts on the same frame as the keypress
+  // ... and the soft "nope" blip for presses while nothing is recording
   let snd = null, nope = null;
   const load = (src, vol) => { if (!src) return null; const a = new Audio(src); a.preload = 'auto'; a.volume = Math.max(0, Math.min(1, Number(vol ?? .7))); a.load(); return a; };
   window.glintOverlay.onSound(cfg => {

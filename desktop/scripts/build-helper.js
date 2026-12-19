@@ -1,3 +1,5 @@
+// Builds bin/glint-helper.exe from helper/GlintHelper.cs with the C# compiler that ships with Windows
+// (.NET Framework 4.x csc.exe) - no SDK, no native Node modules. Skipped when the exe is newer than the source.
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');

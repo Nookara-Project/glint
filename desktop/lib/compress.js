@@ -1,3 +1,12 @@
+// Upload compression (pure, tested in test/compress.test.js): smaller uploads = more room on the Nookara account.
+//
+// Presets cap the resolution / fps and target a bitrate (VBR with a maxrate cap); Custom uses the encoder's own
+// quality knob (NVENC/AMF/QSV CQ, x264 CRF) with a maxrate cap. Rendering uses the GPU encoder picked at startup;
+// NVENC also decodes + scales on the GPU (CUDA). The others decode with D3D11VA and scale on the CPU (scale_d3d11 can't
+// take these frames in this ffmpeg build). If a GPU path fails at runtime the caller retries with gpu:false.
+//
+// Public / unlisted: trim + enabled tracks mixed into ONE AAC track. Drafts: the FULL length, every audio track kept
+// separate (each re-encoded at the preset's audio bitrate), so the web editor can still untrim / re-toggle sources.
 const { mixPlan, normalizeTracks } = require('./tracks');
 const { cropFilter } = require('./crop');
 
@@ -23,8 +32,13 @@ function cleanCustom(c) {
     audioK: AUDIO_K.includes(Number(r.audioK)) ? Number(r.audioK) : DEFAULT_CUSTOM.audioK,
   };
 }
+// the bitrate a resolution "deserves" at 60 fps (kbps) - the custom quality slider scales around it
 function baseKbps(height) { return height >= 1440 ? 14000 : height >= 1080 ? 8000 : height >= 720 ? 4000 : 2000; }
 
+/**
+ * Resolve what a render will do. src = { width, height, fps (source), kbps (source video+audio) }
+ * -> { id, label, width, height, fps, scaled, videoKbps, maxKbps, audioK, quality (custom 0-100), original }
+ */
 function plan(presetId, src, custom) {
   const id = PRESET_IDS.includes(presetId) ? presetId : 'balanced';
   const p = id === 'custom' ? { ...PRESETS.custom, ...cleanCustom(custom) } : PRESETS[id];
@@ -43,7 +57,8 @@ function plan(presetId, src, custom) {
     videoKbps = Math.round(baseKbps(h) * fpsK * (0.3 + (quality / 100) * 1.2));
     maxKbps = Math.round(videoKbps * 1.6);
   } else {
-    const full = (p.maxH * 16) / 9 * p.maxH;
+    // a preset never asks for more than the source has (a 720p source on "High" stays small)
+    const full = (p.maxH * 16) / 9 * p.maxH; // the preset's own resolution in pixels
     const ratio = Math.max(0.45, Math.min(1, (w * h) / full));
     videoKbps = Math.round(p.kbps * fpsK * ratio);
     const srcVideoK = Number(src?.kbps) ? Number(src.kbps) - 160 : Infinity;
@@ -53,8 +68,9 @@ function plan(presetId, src, custom) {
   return { id, label: p.label, width: w, height: h, fps, scaled: h !== sh, videoKbps, maxKbps, audioK: p.audioK, quality, original: false };
 }
 
-const cqOf = q => Math.round(34 - (q / 100) * 16);
-const crfOf = q => Math.round(32 - (q / 100) * 14);
+// quality slider 0..100 -> encoder quality value (lower = better)
+const cqOf = q => Math.round(34 - (q / 100) * 16);   // NVENC / QSV / AMF: 34 .. 18
+const crfOf = q => Math.round(32 - (q / 100) * 14);  // x264: 32 .. 18
 
 function videoEncoderArgs(encoder, pl) {
   const b = `${pl.videoKbps}k`, max = `${pl.maxKbps}k`, buf = `${pl.maxKbps * 2}k`, gop = String(pl.fps * 2);
@@ -82,7 +98,7 @@ function compressArgs(o) {
   const pl = plan(o.preset, crop ? { ...o.source, width: crop.w, height: crop.h } : o.source, o.custom);
   const enc = ['h264_nvenc', 'h264_amf', 'h264_qsv', 'libx264'].includes(o.encoder) ? o.encoder : 'libx264';
   const cuda = o.gpu !== false && enc === 'h264_nvenc';
-  const cudaFrames = cuda && !crop;
+  const cudaFrames = cuda && !crop; // crop needs system-memory frames (CUDA still decodes)
   const d3d = o.gpu !== false && !cuda && enc !== 'libx264';
   const a = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-y'];
   if (cudaFrames) a.push('-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda');
@@ -97,6 +113,7 @@ function compressArgs(o) {
   if (start > 0) a.push('-ss', start.toFixed(3));
   a.push('-i', o.src);
   if (!o.draft && o.trim) a.push('-t', len.toFixed(3));
+  // video: scale (GPU for NVENC) inside the graph so it can sit next to the audio mix
   const graph = [];
   let vmap = '0:v:0';
   const pre = crop ? `${cropFilter(crop)},` : '';
@@ -109,6 +126,7 @@ function compressArgs(o) {
   }
   const aArgs = [];
   if (o.draft) {
+    // every track, separately
     a.push(...(graph.length ? ['-filter_complex', graph.join(';')] : []), '-map', vmap, '-map', '0:a?');
     aArgs.push('-c:a', 'aac', '-b:a', `${pl.audioK}k`);
   } else {
@@ -124,6 +142,10 @@ function compressArgs(o) {
   return { args: a, plan: pl, length: len };
 }
 
+/**
+ * Estimated output size (bytes) and what it saves.
+ * o = { preset, custom, source: {width,height,fps,kbps}, duration, trim, fileSize, audioTrackCount, draft }
+ */
 function estimate(o) {
   const pl = plan(o.preset, !o.draft && o.crop ? { ...o.source, width: o.crop.w, height: o.crop.h } : o.source, o.custom);
   const d = Math.max(0, Number(o.duration) || 0);

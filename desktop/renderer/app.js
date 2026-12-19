@@ -25,13 +25,16 @@
   function trackIcon(t, clip) {
     if (APP_ICONS[t.kind]) return `<img class="app-ico" src="${APP_ICONS[t.kind]}" alt="">`;
     if (t.kind === 'game' && clip?.game?.icon) return `<img class="app-ico" src="${esc(clip.game.icon)}" alt="">`;
+    if (t.kind === 'app' && !t.appId && t.app?.exe === 'spotify.exe') return I.music;
     if (t.kind === 'app') return t.appId ? `<img class="app-ico" src="glint-media://appicon/${esc(t.appId)}" alt="">` : I.app;
     return I[KIND_ICON[t.kind] || 'volume'];
   }
   const VIS = { public: ['globe', 'Public'], unlisted: ['eyeOff', 'Unlisted'], draft: ['fileText', 'Draft'] };
 
+  // ── app state ──
   const S = { settings: null, status: null, account: { signedIn: false }, update: null, encoders: [], version: '', clips: [], view: 'library', clipId: null, filter: 'all', q: '', uploads: new Map(), failed: new Map(), autoDone: new Set(), clipsDir: '', highlight: null };
 
+  // ── snacks + modal ──
   function snack(text, kind = 'ok') {
     const el = h(`<div class="snack ${kind === 'err' ? 'err' : ''}">${kind === 'err' ? I.alert : I.check}<span>${esc(text)}</span></div>`);
     $('#snacks').appendChild(el);
@@ -61,6 +64,7 @@
     });
   }
 
+  // ── accent from the Nookara profile ──
   function applyAccent(hex) {
     const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
     const c = m ? `#${m[1]}` : '#9d8ad1';
@@ -73,12 +77,14 @@
     root.setProperty('--vl-ink', lum > 0.55 ? '#16141c' : '#ffffff');
   }
 
+  // ── chrome: title bar, nav, account ──
   const encName = e => ({ h264_nvenc: 'NVENC', h264_amf: 'AMD AMF', h264_qsv: 'Intel QSV', libx264: 'x264 (CPU)' })[e] || e || '';
+  // which voices are being recorded right now, with a quick way to stop. Only you see this: nobody else in the call is told
   function voiceIndicator(st) {
     const on = (st.audio || []).filter(a => a.live && !a.dup && isVoiceTrack(a));
     if (!on.length) return '';
     const s = S.settings || {};
-    const canStop = s.mic || s.audioDesktop || Object.values(s.audioApps || {}).some(Boolean);
+    const canStop = s.mic || s.audioDesktop || ['discord', 'fluxer', 'ember'].some(k => s.audioApps?.[k]);
     return `<div class="pill voice-pill" title="Only you see this. Nobody else is told they're being recorded.">${I.mic}<span>${esc(on.map(a => a.label).join(', '))}</span>${canStop ? '<button class="btn ghost sm" data-voice-off>Stop</button>' : ''}</div>`;
   }
   async function stopVoices() {
@@ -151,6 +157,7 @@
     if (S.view === 'editor') renderView();
   }
 
+  // ── views ──
   function go(view, clipId) {
     S.view = view; S.clipId = clipId || null;
     renderNav();
@@ -167,6 +174,7 @@
       else if (S.view === 'games') main.appendChild(viewGames());
       else if (S.view === 'settings') main.appendChild(viewSettings());
     } catch (e) {
+      // a broken view must never leave a blank window: show the error with a way back (and drop any banner state)
       console.error('[glint] view failed', S.view, e);
       S.highlight = null;
       main.innerHTML = '';
@@ -177,7 +185,10 @@
     }
   }
 
-  const upTiming = new Map();
+  // ── upload progress (shared by the share panel + library cards) ──
+  // smooth eased fill that creeps toward the next chunk instead of jumping, a scan sweep across the filled part,
+  // stage labels that crossfade, then either a completion flourish (fill -> flash -> check) or a failed state.
+  const upTiming = new Map(); // id -> { at, dur }
   const stageLabel = j => ({ preparing: 'Preparing', rendering: `Rendering${j.presetLabel ? ` · ${j.presetLabel}` : ''} ${Math.round((j.progress || 0) * 100)}%`, uploading: `Uploading ${Math.round((j.progress || 0) * 100)}%`, publishing: 'Publishing', server: 'Rendering on the server' })[j.stage] || 'Working';
   function progressEl(id, compact = false) {
     const el = h(`<div class="up ${compact ? 'compact' : ''}" data-up="${id}"><div class="up-top"><span class="up-lbl"><span></span></span><span class="up-ico"></span></div><div class="up-bar"><i></i></div></div>`);
@@ -203,6 +214,7 @@
     upTiming.set(id, { at: now, p, dur: t?.dur || 3500 });
     bar.style.transition = 'width .45s cubic-bezier(.2,.8,.2,1)';
     bar.style.width = `${Math.max(4, p * 100)}%`;
+    // then creep toward the next chunk boundary over about as long as the last chunk took
     clearTimeout(el._creep);
     const chunks = Math.max(1, job.chunks || 1);
     if (p < 1 && !reduced()) {
@@ -243,6 +255,7 @@
     $('[data-folder]', v).onclick = () => G.openClipsDir();
     const inp = $('.search input', v);
     inp.oninput = () => { S.q = inp.value; fill(); };
+    // "just played": the session's clips, highlighted
     const hl = S.highlight && S.highlight.ids.filter(id => S.clips.some(c => c.id === id));
     if (hl && hl.length) {
       const b = h(`<div class="hl-banner"><div class="hb-i">${I.sparkles}</div><div class="hb-t"><b></b><span>Trim them, mute a track or share them - they're highlighted below.</span></div><button class="btn sm" data-edit>${I.scissors}Edit the latest</button><button class="btn ghost sm icon" data-x title="Dismiss">${I.x}</button></div>`);
@@ -299,20 +312,21 @@
     if (S.uploads.has(c.id)) $('.card-up-slot', el).appendChild(progressEl(c.id, true));
     el.onclick = () => {
       if (S.uploads.has(c.id)) return openUV(c.id, 'progress');
-      if (S.autoDone.has(c.id) && c.upload && c.upload.visibility !== 'draft') return openUV(c.id, 'share');
+      if (S.autoDone.has(c.id) && c.upload && c.upload.visibility !== 'draft') return openUV(c.id, 'share'); // drafts open the editor (still editable here)
       go('editor', c.id);
     };
     return el;
   }
 
+  // ── editor (player + trimmer + per-track audio + export / upload) ──
   let ed = null;
   function stopEditor() {
     if (!ed) return;
-    try { ed.crop?.stop(); } catch {  }
+    try { ed.crop?.stop(); } catch { /* fine */ }
     cancelAnimationFrame(ed.raf);
     document.removeEventListener('keydown', ed.key);
-    for (const a of ed.audios || []) { try { a.el.pause(); a.el.removeAttribute('src'); a.el.load(); } catch {  } }
-    try { ed.video.pause(); ed.video.removeAttribute('src'); ed.video.load(); } catch {  }
+    for (const a of ed.audios || []) { try { a.el.pause(); a.el.removeAttribute('src'); a.el.load(); } catch { /* fine */ } }
+    try { ed.video.pause(); ed.video.removeAttribute('src'); ed.video.load(); } catch { /* fine */ }
     ed = null;
   }
   function viewEditor() {
@@ -351,10 +365,11 @@
     setRange(vol);
     const master = () => Number(vol.value);
     video.volume = master();
-    vol.oninput = () => { setRange(vol); video.volume = master(); applyTrackVolumes(); try { localStorage.setItem('glint.vol', vol.value); } catch {  } };
+    vol.oninput = () => { setRange(vol); video.volume = master(); applyTrackVolumes(); try { localStorage.setItem('glint.vol', vol.value); } catch { /* fine */ } };
     if (!c.missing) video.src = `glint-media://clip/${c.id}`;
     const dur = () => (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : c.duration) || 1;
 
+    // per-track preview: each track as its own <audio>, kept in sync with the (muted) video
     const tracksList = (c.audioTracks || []).map(t => ({ ...t }));
     function applyTrackVolumes() {
       for (const a of ed?.audios || []) {
@@ -365,7 +380,7 @@
     }
     const syncAudio = force => {
       for (const a of ed?.audios || []) {
-        if (force || Math.abs(a.el.currentTime - video.currentTime) > 0.06) { try { a.el.currentTime = video.currentTime; } catch {  } }
+        if (force || Math.abs(a.el.currentTime - video.currentTime) > 0.06) { try { a.el.currentTime = video.currentTime; } catch { /* not ready */ } }
         if (!video.paused && a.el.paused) a.el.play().catch(() => {});
         if (video.paused && !a.el.paused) a.el.pause();
       }
@@ -415,6 +430,7 @@
     video.onseeked = () => syncAudio(true);
     video.onloadedmetadata = () => { if (ed.trim.out > dur() || !ed.trim.out) ed.trim.out = dur(); video.currentTime = ed.trim.in; draw(); };
 
+    // timeline
     const tl = $('.tl', v), hin = $('.tl-h.in', v), hout = $('.tl-h.out', v), head = $('.tl-head', v), sel = $('.tl-sel', v), shL = $('.tl-shade.l', v), shR = $('.tl-shade.r', v);
     const pct = t => `${(t / dur()) * 100}%`;
     function draw() {
@@ -540,8 +556,8 @@
     }
     return el;
   }
-  const visHint = v => ({ draft: 'Only you can see it. Uploads the tracks that are on, so you can keep editing it here or on the web, then publish.', unlisted: 'Anyone with the link can watch it, and they can pass the link on.', public: 'Listed on clips.nookara.cc and your profile.' })[v];
-  const isVoiceTrack = t => !!t && (t.kind !== 'game' || t.label === 'System audio');
+  const visHint = v => ({ draft: 'Only you can see it. Uploads the tracks that are on in the timeline, so you can keep editing it here or on the web, then publish.', unlisted: 'Anyone with the link can watch it, and they can pass the link on.', public: 'Listed on clips.nookara.cc and your profile.' })[v];
+  const isVoiceTrack = t => !!t && (t.kind !== 'game' || t.label === 'System audio'); // (lib/tracks.js isVoice)
   function sharePanel(c, fresh = false) {
     const el = h(`<div class="panel share-panel ${fresh ? 'fresh' : ''}"><div class="panel-h">${I.globe}Share on Glint</div><div class="panel-b stack"></div></div>`);
     const b = $('.panel-b', el);
@@ -626,7 +642,7 @@
     let visibility = ['public', 'unlisted', 'draft'].includes(localStorage.getItem('glint.visibility')) ? localStorage.getItem('glint.visibility') : 'public';
     let preset = S.settings.uploadPreset || 'balanced';
     let custom = { ...(S.settings.uploadCustom || {}) };
-    const form = h(`<div class="stack"><div><div class="lbl">Title</div><input class="field full" maxlength="100"></div><div class="review-slot"></div><div class="vis-slot"><div class="lbl">Upload as</div></div><p class="muted vis-hint" style="margin:0"></p>
+    const form = h(`<div class="stack"><div><div class="lbl">Title</div><input class="field full" maxlength="100"></div><div class="vis-slot"><div class="lbl">Upload as</div></div><p class="muted vis-hint" style="margin:0"></p>
       <div class="preset-slot"><div class="lbl">Compression</div></div><div class="est"><span class="est-size"></span><span class="est-save"></span></div><div class="storage-slot"></div>
       <button class="btn full" data-go>${I.cloudUpload}<span></span></button></div>`);
     $('input', form).value = c.title;
@@ -651,38 +667,7 @@
       $('.vis-hint', form).textContent = visHint(visibility);
       $('span', goBtn).textContent = visibility === 'draft' ? 'Upload draft' : `Upload${c.trim ? ' trimmed clip' : ''}`;
     };
-    const reviewTracks = (c.audioTracks || []).filter(t => t && Number.isInteger(t.index));
-    const hasVoice = reviewTracks.some(isVoiceTrack);
-    const trackStates = {};
-    let preview = null;
-    const stopPreview = () => { if (preview) { preview.el.pause(); preview.btn.innerHTML = I.play; preview = null; } };
-    if (hasVoice) {
-      const box = $('.review-slot', form);
-      box.appendChild(h('<div class="lbl">Audio on this upload</div>'));
-      for (const t of reviewTracks) {
-        const voice = isVoiceTrack(t);
-        trackStates[t.index] = voice ? false : t.enabled !== false;
-        const row = h(`<div class="review-trk"><button class="btn ghost sm icon" title="Listen">${I.play}</button><div class="review-n"><b></b>${voice ? "<span>This track may have other people's voices</span>" : ''}</div><button class="toggle ${trackStates[t.index] ? 'on' : ''}"></button></div>`);
-        $('b', row).textContent = t.label;
-        const listen = $('button', row), sw = $('.toggle', row);
-        sw.onclick = () => { trackStates[t.index] = !trackStates[t.index]; sw.classList.toggle('on', trackStates[t.index]); };
-        listen.onclick = async () => {
-          if (preview?.index === t.index) return stopPreview();
-          stopPreview();
-          await G.library.tracks(c.id);
-          const el = new Audio(`glint-media://track/${c.id}/${t.index}`);
-          el.currentTime = c.trim?.in || 0;
-          preview = { index: t.index, el, btn: listen };
-          listen.innerHTML = I.pause;
-          el.onended = stopPreview;
-          el.ontimeupdate = () => { if (!form.isConnected || (c.trim && el.currentTime >= c.trim.out)) stopPreview(); };
-          el.play().catch(stopPreview);
-        };
-        box.appendChild(row);
-      }
-      box.appendChild(h('<p class="muted" style="margin:6px 0 0">Tracks you leave off aren\'t uploaded. On a draft they\'re left out of the file, so turning one on later means uploading again.</p>'));
-    }
-    $('.vis-slot', form).appendChild(visSeg(visibility, true, v => { visibility = v; try { localStorage.setItem('glint.visibility', v); } catch {  } paint(); refreshEst(); }));
+    $('.vis-slot', form).appendChild(visSeg(visibility, true, v => { visibility = v; try { localStorage.setItem('glint.visibility', v); } catch { /* fine */ } paint(); refreshEst(); }));
     $('.preset-slot', form).appendChild(presetPicker(preset, custom, (p, cu) => { preset = p; custom = cu; refreshEst(); }));
     paint();
     refreshEst();
@@ -693,8 +678,7 @@
         const ok = await modal({ title: 'Not enough Nookara space', body: `<p>This upload is about <b>${fmtBytes(lastEst.bytes)}</b>, but your account only has <b>${fmtBytes(space.remaining)}</b> left.</p><p>Pick a smaller compression preset, trim the clip, or delete some uploads on Nookara first.</p>`, actions: [{ label: 'Change it', kind: 'ghost', value: false }, { label: 'Try anyway', kind: 'danger', value: true }] });
         if (!ok) return;
       }
-      stopPreview();
-      startUpload(c, { title: $('input', form).value, visibility, preset, custom, ...(hasVoice ? { trackStates } : {}) });
+      startUpload(c, { title: $('input', form).value, visibility, preset, custom });
     };
     b.appendChild(form);
     return el;
@@ -707,6 +691,9 @@
     const r = await G.upload.start(c.id, opts);
     await afterJob(c.id, r, opts, false);
   }
+  // ── crop tool (non-destructive, source pixels; CONTRACT v1.1.8) ──
+  // A rect with 8 handles over the video's actual picture area (object-fit: contain), aspect presets, number fields.
+  // Outside the crop is shaded on the player all the time, so a cropped clip previews cropped.
   const CROP_MIN = 64;
   const evenDown = n => Math.max(0, Math.floor(n / 2) * 2);
   function cropPreset(aspect, W, H) {
@@ -716,7 +703,7 @@
     w = evenDown(w); hh = evenDown(hh);
     return { x: evenDown((W - w) / 2), y: evenDown((H - hh) / 2), w, h: hh };
   }
-  function cropFit(r, aspect, W, H) {
+  function cropFit(r, aspect, W, H) { // keep the centre, force the aspect, stay inside (same maths as lib/crop.js fitAspect)
     if (!aspect) return r;
     const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
     let w = r.w, hh = w / aspect;
@@ -751,13 +738,15 @@
       b.onclick = () => {
         aspectKey = k;
         $$('button', aspSeg).forEach(x => x.classList.toggle('on', x === b));
+        // an aspect = the biggest centred rect of it (then drag to place it); Game window = where the window was
         crop = a === 'window' ? { ...c.windowRect } : a ? cropPreset(a, W(), H()) : (crop || cropPreset(null, W(), H()));
         paint(); save();
       };
       b.classList.toggle('on', k === aspectKey);
       aspSeg.appendChild(b);
     }
-    const aspect = () => { const a = aspects.find(x => x[0] === aspectKey)?.[2]; return typeof a === 'number' ? a : null; };
+    const aspect = () => { const a = aspects.find(x => x[0] === aspectKey)?.[2]; return typeof a === 'number' ? a : null; }; // (Game window = free once placed)
+    // video picture box inside the player (object-fit: contain)
     const box = () => {
       const pr = player.getBoundingClientRect(), vw = W(), vh = H();
       const s = Math.min(pr.width / vw, pr.height / vh);
@@ -771,6 +760,7 @@
       const b = box();
       const L = b.left + r.x * b.s, T = b.top + r.y * b.s, Wd = r.w * b.s, Hd = r.h * b.s;
       Object.assign(rectEl.style, { left: `${L}px`, top: `${T}px`, width: `${Wd}px`, height: `${Hd}px` });
+      // shade = everything outside the rect (one element, big box-shadow trick would round nothing - clip-path polygon)
       shade.style.clipPath = full && !editing ? 'none' : `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${L}px ${T}px, ${L + Wd}px ${T}px, ${L + Wd}px ${T + Hd}px, ${L}px ${T + Hd}px, ${L}px ${T}px)`;
       shade.hidden = full;
       sizeEl.textContent = `${r.w} x ${r.h}`;
@@ -786,6 +776,7 @@
         if (r) { c.crop = r.crop; if (!r.crop) crop = null; paint(); }
       }, 300);
     }
+    // dragging: the rect (move) or a handle (resize; aspect kept when one is picked)
     rectEl.onpointerdown = e => {
       if (!editing) return;
       e.preventDefault(); e.stopPropagation();
@@ -836,6 +827,7 @@
     return { stop: () => ro.disconnect(), isEditing: () => editing };
   }
 
+  // ── compression presets (lib/compress.js) + the account's space ──
   const PRESETS = [['original', 'Original'], ['high', 'High'], ['balanced', 'Balanced'], ['small', 'Small'], ['tiny', 'Tiny'], ['custom', 'Custom']];
   const PRESET_NOTE = { original: 'No re-encode unless the trim or the track mix needs one', high: 'Up to 1440p, ~12 Mbps', balanced: '1080p, ~6 Mbps - the sweet spot', small: '720p, ~3 Mbps', tiny: '720p 30 fps, ~1.2 Mbps', custom: 'Your own resolution, frame rate and quality' };
   function presetPicker(cur, custom, onChange) {
@@ -874,10 +866,14 @@
     return el;
   }
 
+  // ── fullscreen upload view + share dialog ──
+  // A manual upload / publish opens this over the whole window: preview of the trimmed range, the big progress bar,
+  // bytes + speed + ETA, Cancel / Keep in background. On success it turns into the share dialog; on failure it shakes
+  // red with Retry / Close. Auto-uploads never open it, but clicking their card does.
   const UV = { id: null, mode: null, opts: null, samples: [] };
   const fmtBytes = b => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(0, Math.round(b / 1e3))} KB`);
   const fmtEta = s => (s == null || !isFinite(s) ? '' : s < 60 ? `${Math.ceil(s)} s left` : `${Math.floor(s / 60)} min ${Math.ceil(s % 60)} s left`);
-  function rateOf(samples, total) {
+  function rateOf(samples, total) { // (same maths as lib/uploadflow.js rate)
     if (samples.length < 2) return { bps: 0, eta: null };
     const last = samples[samples.length - 1], first = samples.find(x => last.t - x.t <= 8000) || samples[0];
     const dt = (last.t - first.t) / 1000, bps = dt > 0 ? Math.max(0, (last.sent - first.sent) / dt) : 0;
@@ -1010,7 +1006,7 @@
       const row = h(`<div class="uv-act slide"><button class="btn ghost">${I.pencil}Edit on web</button><button class="btn ghost">${I.pencil}Edit in app</button><button class="btn">${I.send}Publish</button></div>`);
       const [web, edit, pubBtn] = $$('button', row);
       web.onclick = () => G.openExternal(`https://clips.nookara.cc/c/${u.id}`);
-      edit.classList.remove('ghost');
+      edit.classList.remove('ghost'); // the primary edit action
       edit.onclick = () => { const here = S.view === 'editor' && S.clipId === c.id; closeUV(false); if (!here) go('editor', c.id); };
       pubBtn.onclick = () => publishFlow(c, { visibility: pv, title: c.title, publish: true });
       el.appendChild(row);
@@ -1036,6 +1032,7 @@
     const r = await G.upload.publish(c.id, { visibility: opts.visibility, title: opts.title });
     await afterJob(c.id, r, opts, true);
   }
+  // a manual upload / publish finished: completion flourish -> share dialog, or the failed state (in the view if open)
   async function afterJob(id, r, opts, isPublish) {
     const inView = UV.id === id && !$('#uv').hidden;
     const bar = inView ? $('#uv [data-up]') : $(`.share-panel [data-up="${id}"]`);
@@ -1062,6 +1059,7 @@
     }
     renderDock();
   }
+  // backgrounded uploads: a small dock bottom-left; click = back to the fullscreen view
   function renderDock() {
     let dock = $('#dock');
     if (!dock) { dock = h(`<div class="dock" id="dock"></div>`); document.body.appendChild(dock); }
@@ -1144,6 +1142,8 @@
     const ok = await modal({ title, body, actions: [{ label: 'Cancel', kind: 'ghost', value: false }, { label: 'Save', value: true }] });
     return ok ? inp.value.trim() : null;
   }
+  // "Game not detected?": a dropdown of running programs (icon + window title) -> saved + recorded right away
+  // a dropdown of running programs (icon + window title) with refresh + an action button
   function runningPicker({ mode, actionLabel, empty, onPick }) {
     const wrap = h(`<div class="set picker"><div class="dd"><button class="dd-btn"><span class="dd-cur"><span class="muted">Choose a running program...</span></span>${I.chevronDown}</button><div class="dd-list" hidden></div></div>
       <button class="btn ghost icon" data-refresh title="Refresh">${I.refresh}</button><button class="btn" data-add disabled>${I.plus}${esc(actionLabel)}</button></div>`);
@@ -1175,6 +1175,7 @@
     wrap.setDisabled = on => { btn.disabled = on; add.disabled = on || !chosen; wrap.classList.toggle('off', on); };
     return wrap;
   }
+  // "Game not detected?": pick it -> saved + recorded right away
   function notDetectedSection() {
     const sec = h(`<div class="sec"><div class="sec-h"><div class="si">${I.search}</div><div><h2>Game not detected?</h2><p>Pick it from what's running - Glint remembers it and starts recording now</p></div></div></div>`);
     sec.appendChild(runningPicker({ mode: 'games', actionLabel: 'Add & record', empty: 'No game-like programs with a window are running.', onPick: async p => { const name = await askName('Name this game', p.name); if (name) addGame(p.path, name); } }));
@@ -1203,13 +1204,14 @@
       r.onchange = () => fn(Number(r.value));
       return el;
     };
-    const reveal = (sec, after, rows) => {
+    const reveal = (sec, after, rows) => { // sub-rows that slide in/out with their toggle
       const box = h(`<div class="sub-rows ${after ? 'open' : ''}"><div class="sub-in"></div></div>`);
       rows($('.sub-in', box));
       sec.appendChild(box);
       return on => box.classList.toggle('open', on);
     };
 
+    // clipping
     const clip = section('aperture', 'Clipping', 'How clips are made');
     const hk = h(`<button class="hk"></button>`);
     hk.textContent = s.hotkey;
@@ -1225,6 +1227,7 @@
     lenWrap.appendChild(customIn);
     row(clip, 'Clip length', 'How far back a clip goes (custom: 5 - 600 seconds)', lenWrap);
 
+    // audio
     const au = section('headphones', 'Audio', 'Every source is its own track in the clip - mute or rebalance them later in the trimmer');
     const gameT = toggle(s.audioGame, async nv => { await set({ audioGame: nv }); openGame(nv); });
     row(au, 'Game audio', "Only the game's own sound (its whole process tree) - no music or notifications. Falls back to the whole system mix on older Windows.", gameT);
@@ -1241,9 +1244,12 @@
       const rr = row(au, `${label} voice chat`, `Records other people, and they aren't told. You need their permission where the law requires it. Its own track while ${label} is running${k === 'discord' ? ' (Canary / PTB too)' : ''}, captured before you press save`, toggle(s.audioApps?.[k] !== false, nv => set({ audioApps: { [k]: nv } })));
       $('.st b', rr).insertAdjacentHTML('afterbegin', `<img class="app-ico inline" src="${APP_ICONS[k]}" alt="">`);
     }
+    const sp = row(au, 'Spotify', "Its own track while Spotify is running. If you added Spotify under App audio, that one is used instead", toggle(s.audioApps?.spotify !== false, nv => set({ audioApps: { spotify: nv } })));
+    $('.st b', sp).insertAdjacentHTML('afterbegin', `<span class="app-ico-fb">${I.music}</span>`);
+    // apps you added: each its own track while it runs
     const appBox = h(`<div class="apps-box"><div class="apps-h"><b>App audio</b><span>Any program on its own track while it's running - like Spotify or a browser. Up to 8 tracks in total.</span></div><div class="apps-list"></div></div>`);
     au.appendChild(appBox);
-    const builtinCount = () => { const st = S.settings; return (st.audioGame !== false ? 1 : 0) + (st.mic ? 1 : 0) + ['discord', 'fluxer', 'ember'].filter(k => st.audioApps?.[k] !== false).length + (st.audioDesktop ? 1 : 0); };
+    const builtinCount = () => { const st = S.settings; return (st.audioGame !== false ? 1 : 0) + (st.mic ? 1 : 0) + ['discord', 'fluxer', 'ember'].filter(k => st.audioApps?.[k] !== false).length + (st.audioApps?.spotify !== false && !st.audioCustomApps.some(a => a.exe.toLowerCase() === 'spotify.exe') ? 1 : 0) + (st.audioDesktop ? 1 : 0); };
     const full = () => builtinCount() + S.settings.audioCustomApps.filter(a => a.enabled).length >= 8;
     const paintApps = () => {
       const list = $('.apps-list', appBox);
@@ -1283,6 +1289,7 @@
     row(au, 'Entire desktop audio', 'An extra track with everything you hear on the PC (music, notifications...)', toggle(s.audioDesktop, nv => set({ audioDesktop: nv })));
     row(au, 'Audio sync fine-tune', 'Glint lines audio up automatically. If clips still sound early or late, nudge it here (new clips).', slider(s.audioOffsetMs, -300, 300, val => set({ audioOffsetMs: val }), ' ms'));
 
+    // video
     const vid = section('video', 'Video quality', S.encoders.length ? `Encoder found: ${S.encoders.filter(e => e !== 'libx264').map(encName).join(', ') || 'CPU only'}` : '');
     row(vid, 'Capture', 'Game window = just the game when it runs in a window (fullscreen / borderless games always record the whole monitor). Whole monitor = everything on that screen.', seg([['window', 'Game window (auto)'], ['monitor', 'Whole monitor']], s.captureMode || 'window', val => set({ captureMode: val })));
     row(vid, 'Resolution', 'Native is the lightest: frames go straight from the GPU to the encoder. Lower resolutions are scaled on the CPU.', seg([['720', '720p'], ['1080', '1080p'], ['1440', '1440p'], ['native', 'Native']], s.resolution, val => set({ resolution: val })));
@@ -1295,6 +1302,7 @@
     row(vid, 'Show the mouse cursor', '', toggle(s.cursor, nv => set({ cursor: nv })));
     row(vid, 'Always record', 'Keep the buffer running even when no game is detected (uses a little GPU all the time)', toggle(s.alwaysRecord, nv => set({ alwaysRecord: nv })));
 
+    // sound + popups
     const so = section('bell', 'Sound & popups');
     const grid = h(`<div class="sounds"></div>`);
     const names = { shutter: 'Shutter', sparkle: 'Sparkle', coin: 'Coin', whoosh: 'Whoosh', glint: 'Glint' };
@@ -1327,6 +1335,7 @@
     row(so, 'Popup corner', '', corners);
     row(so, 'Open Glint when a game closes', "If you made clips, Glint pops up with them ready to edit (not while another game is running)", toggle(s.openOnGameClose, nv => set({ openOnGameClose: nv })));
 
+    // uploads
     const ul = section('cloudUpload', 'Uploads', S.account.signedIn ? 'To your Nookara account, shown on clips.nookara.cc' : 'Sign in with Nookara to upload');
     row(ul, 'Auto-upload', 'Upload new clips in the background, with game audio only. Upload by hand if you want voices on a clip', seg([['off', 'Off'], ['on_clip', 'When clipped'], ['on_game_close', 'When the game closes']], s.autoUpload, async val => { await set({ autoUpload: val }); openAuto(val !== 'off'); }));
     const openAuto = reveal(ul, s.autoUpload !== 'off', box => {
@@ -1348,6 +1357,7 @@
       G.storageUsage().then(u => { if (u) $('.sc', srow).appendChild(storageLine(u)); else srow.remove(); });
     }
 
+    // storage
     const st = section('hardDrive', 'Storage');
     const dir = h(`<div class="row" style="margin:0"><button class="btn ghost sm">${I.folder}Open</button><button class="btn ghost sm">Change...</button></div>`);
     const [openB, changeB] = $$('button', dir);
@@ -1355,8 +1365,10 @@
     changeB.onclick = async () => { const p = await G.pickFolder(); if (p) { await set({ clipsDir: p }); S.clipsDir = p; renderView(); snack('New clips will be saved there.'); } };
     row(st, 'Clips folder', `<span style="font-family:var(--mono)">${esc(S.clipsDir)}</span><br>New clips go into a folder per game.`, dir);
 
+    // game not detected
     const nd = notDetectedSection(); nd.style.setProperty('--i', secN++); v.appendChild(nd);
 
+    // app
     const ap = section('app', 'App', `Glint ${S.version}`);
     row(ap, 'Start with Windows', 'Glint waits quietly in the tray until you play', toggle(s.startWithWindows, nv => set({ startWithWindows: nv })));
     row(ap, 'Start minimized to the tray', '', toggle(s.startMinimized, nv => set({ startMinimized: nv })));
@@ -1379,8 +1391,9 @@
       audio?.pause();
       const src = name === 'custom' ? `glint-media://sound/custom?t=${Date.now()}` : `../assets/sounds/${name}.wav`;
       audio = new Audio(src); audio.volume = (S.settings?.soundVolume ?? 70) / 100; audio.play().catch(() => {});
-    } catch {  }
+    } catch { /* fine */ }
   }
+  // capture a key combo as an Electron accelerator
   function listenHotkey(btn, done) {
     btn.classList.add('listening');
     btn.textContent = 'Press a combo...';
@@ -1399,6 +1412,7 @@
     window.addEventListener('keydown', key, true);
   }
 
+  // ── data ──
   async function refreshLibrary() {
     const list = await G.library.list();
     if (Array.isArray(list)) {
@@ -1408,33 +1422,28 @@
     renderNav();
   }
 
+  // once per install: the mic, voice chat and Spotify are on by default (1.4), this says so and lets you turn them off.
+  // Only asks about what you never answered (1.2 asked about the mic, 1.3 about voice chat). Closing it keeps them on
   async function askAboutMic() {
-    await askMicOnce();
-    await askVoiceOnce();
-  }
-  async function askVoiceOnce() {
-    if (S.settings.voiceAsked) return;
+    const st = S.settings;
+    if (st.micAsked && st.voiceAsked) return;
+    const askMic = !st.micAsked, askVoice = !st.voiceAsked;
+    const what = [askMic && 'your microphone', askVoice && 'Discord, Fluxer, Ember and Spotify'].filter(Boolean).join(', and ');
     const on = await modal({
-      title: 'Record voice chat?',
-      body: `<p>Glint can save what you hear in Discord, Fluxer and Ember, each on its own track. <b>That records other people</b>, and they aren't told.</p><p>You need their permission where the law requires it. Rules differ between countries, and this setting can't get that permission for you.</p><p>While a game runs, Glint keeps a rolling recording of the last while, so this is captured before you press save. Nothing leaves your PC until you upload.</p><p>It stays off unless you turn it on, and you can change this any time in Settings.</p>`,
-      actions: [{ label: 'Turn it on', value: true, kind: 'ghost' }, { label: 'Keep it off', value: false }],
+      title: 'Glint records your audio',
+      body: `<p>Glint saves ${what} in your clips, each on its own track that you can turn off in the clip's timeline. Only tracks that are on get uploaded.</p>${askVoice ? "<p>Voice chat <b>records other people</b>, and they aren't told. You need their permission where the law requires it. Rules differ between countries, and this setting can't get that permission for you.</p>" : ''}<p>While a game runs, Glint keeps a rolling recording of the last while, so this is captured before you press save. Nothing leaves your PC until you upload.</p><p>You can change this any time in Settings.</p>`,
+      actions: [{ label: 'Turn them off', value: false, kind: 'ghost' }, { label: 'Keep them on', value: true }],
     });
-    const yes = on === true;
-    const r = await G.setSettings({ audioApps: { discord: yes, fluxer: yes, ember: yes }, voiceAsked: true });
-    if (r?.settings) { S.settings = r.settings; if (S.view === 'settings') renderView(); }
-  }
-  async function askMicOnce() {
-    if (S.settings.micAsked) return;
-    const on = await modal({
-      title: 'Record your microphone?',
-      body: `<p>Glint can save your voice in your clips, on its own track that you can mute before uploading.</p><p>While a game runs, Glint keeps a rolling recording of the last while, so this is captured before you press save. Nothing leaves your PC until you upload.</p><p>It stays off unless you turn it on, and you can change this any time in Settings.</p>`,
-      actions: [{ label: 'Turn it on', value: true, kind: 'ghost' }, { label: 'Keep it off', value: false }],
-    });
-    const r = await G.setSettings({ mic: on === true, micAsked: true });
+    const off = on === false;
+    const patch = { micAsked: true, voiceAsked: true };
+    if (askMic) patch.mic = !off;
+    if (askVoice) patch.audioApps = { discord: !off, fluxer: !off, ember: !off, spotify: !off };
+    const r = await G.setSettings(patch);
     if (r?.settings) { S.settings = r.settings; if (S.view === 'settings') renderView(); }
   }
 
   async function init() {
+    // an app icon that can't load (removed app, no icon) -> lucide app-window (inline onerror is blocked by the CSP)
     document.addEventListener('error', e => {
       const img = e.target;
       if (img && img.tagName === 'IMG' && img.classList.contains('app-ico')) { const sp = document.createElement('span'); sp.className = 'app-ico-fb'; sp.innerHTML = I.app; img.replaceWith(sp); }
@@ -1469,6 +1478,7 @@
     G.onUpload(async u => {
       const bars = () => $$(`[data-up="${u.id}"]`);
       if (u.stage === 'done' || u.stage === 'failed') {
+        // auto-uploads finish here (manual ones finish in startUpload)
         if (!u.auto) return;
         if (u.stage === 'done') { await Promise.all(bars().map(finishProgress)); S.uploads.delete(u.id); S.autoDone.add(u.id); snack('Clip auto-uploaded - click it to share.'); renderDock(); }
         else { S.uploads.delete(u.id); S.failed.set(u.id, { error: u.error, opts: { visibility: S.settings.autoUploadVisibility, voiceOff: true } }); bars().forEach(b => failProgress(b, 'Auto-upload failed')); snack(u.error || 'Auto-upload failed.', 'err'); await wait(900); renderDock(); }

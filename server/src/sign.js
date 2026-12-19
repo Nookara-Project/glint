@@ -1,3 +1,4 @@
+// HMAC-signed, expiring URLs for owner-only files (draft proxies / thumbnails) that <video>/<img> can't send a token for.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -12,7 +13,9 @@ function createSigner(dataDir) {
   }
   const mac = (p, exp) => crypto.createHmac('sha256', secret).update(`${p}|${exp}`).digest('base64url').slice(0, 32);
   return {
+    // -> "exp=..&sig=.."
     query(p, ttlSec) {
+      // round expiry to the hour so the URL (and browser cache) is stable for a while
       const exp = Math.ceil((Date.now() / 1000 + ttlSec) / 3600) * 3600;
       return `exp=${exp}&sig=${mac(p, exp)}`;
     },

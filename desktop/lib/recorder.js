@@ -1,3 +1,14 @@
+// The always-on replay buffer.
+//
+//   glint-helper audio  --(raw f32le 48k stereo on a pipe)-->  ffmpeg  --> %TEMP%\Glint\buffer\<session>\seg_000123.ts
+//   ddagrab (the game's monitor) ------------------------------^          + list.csv (the newest segments)
+//
+// Segments older than the longest clip you can ask for (+ a margin) are deleted every few seconds, so the buffer is a
+// rolling window on disk (about 15 MB per minute per 2 Mbit/s). Saving a clip = wait for the segment that contains the
+// hotkey moment to close, stream-copy the right segments into one MP4 (lib/ringbuffer.js picks them), done - no
+// re-encode, so it takes well under a second and costs nothing on the GPU.
+//
+// If the capture dies on start with a hardware encoder, the next one is tried (NVENC -> AMF -> QSV -> libx264).
 const { spawn } = require('child_process');
 const EventEmitter = require('events');
 const fs = require('fs');
@@ -16,17 +27,19 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 class Recorder extends EventEmitter {
   constructor() {
     super();
-    this.session = null;
+    this.session = null;   // { dir, ff, helper, opts, startedAt, audioT0, encoder, stopping }
     this.encoders = ['libx264'];
-    this.failed = new Set();
+    this.failed = new Set(); // encoders that died on start this run
     this.saving = 0;
     this.restartTimer = null;
     this.pruneTimer = null;
-    this.wanted = null;
+    this.wanted = null;    // the opts we should be recording with (null = stopped)
   }
+  // list = encoder names best first; chains = { encoder: 'direct'|'hwmap'|'download' } from the real-capture probe
   setEncoders(list, chains) {
     this.encoders = list && list.length ? list : ['libx264'];
     if (chains) this.chains = chains;
+    // started before detection finished (on libx264): switch to the hardware encoder now
     if (this.session && this.wanted && this.pickEncoder(this.wanted.encoder) !== this.session.encoder) this._restart(0);
   }
   pickEncoder(pref) {
@@ -44,6 +57,10 @@ class Recorder extends EventEmitter {
     return { recording: true, capture: s.cap ? { mode: s.cap.mode, width: s.cap.width, height: s.cap.height } : null, encoder: s.encoder, since: s.startedAt, size: s.size, fps: s.fps, kbps: s.kbps, audio, outputIdx: s.opts.outputIdx };
   }
 
+  /**
+   * opts = { outputIdx, monW, monH, resolution, fps, bitrate, encoder ('auto'|name), cursor, systemAudio, mic (null|'default'|id),
+   *          sysGain, micGain, keepSec }
+   */
   start(opts) {
     this.wanted = { ...opts };
     const same = this.session && !this.session.stopping && JSON.stringify(this.session.opts) === JSON.stringify(this.wanted);
@@ -80,10 +97,11 @@ class Recorder extends EventEmitter {
       for (const line of d.split(/\r?\n/)) {
         const ot = /^out_time_us=(\d+)/.exec(line);
         if (ot) { const v = Number(ot[1]); if (v > s.outTime) { s.outTime = v; s.progressAt = Date.now(); } continue; }
-        if (!line || /^[a-z_0-9]+=/.test(line)) continue;
+        if (!line || /^[a-z_0-9]+=/.test(line)) continue; // -progress key=value lines
         s.err = (s.err + line + '\n').slice(-4000);
       }
     });
+    // one --track per audio source (lib/tracks.js planTracks); they come back interleaved on one pipe
     const hargs = ['audio', ...plan.flatMap(t => ['--track', t.arg])];
     const h = spawn(paths.helper, hargs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     s.helper = h;
@@ -104,7 +122,7 @@ class Recorder extends EventEmitter {
             if (s.events.length > 500) s.events.splice(0, 100);
             this.emit('status', this.status());
           }
-        } catch {  }
+        } catch { /* not json */ }
       }
     });
 
@@ -128,6 +146,7 @@ class Recorder extends EventEmitter {
     clearInterval(this.pruneTimer);
     this.pruneTimer = setInterval(() => {
       this._prune().catch(() => {});
+      // window capture (WGC) only gets frames when the window presents: none for a while = stalled -> main switches mode
       if (s.cap?.mode === 'window' && this.session === s && Date.now() - s.startedAt > 8000 && Date.now() - s.progressAt > 7000 && !s.stallSent) {
         s.stallSent = true;
         this.emit('stalled', { hwnd: s.cap.hwnd });
@@ -142,14 +161,16 @@ class Recorder extends EventEmitter {
     if (!s) return;
     s.stopping = true;
     this.session = null;
-    try { s.helper?.stdin.end(); } catch {  }
-    try { s.helper?.kill(); } catch {  }
-    try { s.ff?.kill(); } catch {  }
+    try { s.helper?.stdin.end(); } catch { /* fine */ }
+    try { s.helper?.kill(); } catch { /* fine */ }
+    try { s.ff?.kill(); } catch { /* fine */ }
+    // a clip being saved still needs the files: clean up once it's done
     const rm = () => fsp.rm(s.dir, { recursive: true, force: true }).catch(() => {});
     if (removeFiles) { if (this.saving) this.once('saved-any', () => setTimeout(rm, 1500)); else setTimeout(rm, 1500); }
     this.emit('status', this.status());
   }
 
+  // finished segments with their wall-clock end times
   async _segments(dir) {
     let text = '';
     try { text = await fsp.readFile(path.join(dir, 'list.csv'), 'utf8'); } catch { return []; }
@@ -168,12 +189,16 @@ class Recorder extends EventEmitter {
     for (const f of rb.filesToPrune(files, segs, s.keepSec)) await fsp.rm(path.join(s.dir, f), { force: true }).catch(() => {});
   }
 
+  /**
+   * Save the last `lengthSec` seconds into `outFile`. -> { file, duration, trim:{in,out}, width, height, audioShift }
+   */
   async saveClip(lengthSec, outFile, userOffsetMs = 0, pressMs = Date.now()) {
     const s = this.session;
     if (!s) throw new Error('not_recording');
     const press = pressMs;
     this.saving++;
     try {
+      // wait for the segment holding the press to close (1 s segments: normally < 1.2 s)
       let segs = [];
       const until = press + 4000;
       for (;;) {
@@ -188,6 +213,7 @@ class Recorder extends EventEmitter {
       await fsp.mkdir(path.dirname(outFile), { recursive: true });
       const listFile = path.join(s.dir, `clip-${press}.txt`);
       await fsp.writeFile(listFile, concatList(pick.segments.map(sg => path.join(s.dir, sg.file))));
+      // which tracks this clip keeps (an app's track only if it ran during the clip), titled for players / the web editor
       const all = s.tracks || s.plan.map(t => ({ ...t, state: 'device' }));
       const keep = tracks.clipTracks(all, s.events, press - (Number(lengthSec) || 30) * 1000 - 1500, press);
       const audio = keep.map(i => ({ stream: i, title: all[i].label }));
@@ -205,6 +231,7 @@ class Recorder extends EventEmitter {
       if (!this.saving) this.emit('saved-any');
     }
   }
+  // clear out buffers left behind by a crash
   static async cleanStale() {
     let dirs = [];
     try { dirs = await fsp.readdir(BUFFER_ROOT); } catch { return; }

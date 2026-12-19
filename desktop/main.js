@@ -1,7 +1,20 @@
+// Glint - Medal-style game clipper for Windows (Nookara / IKELENE.net).
+//
+//   lib/gamedetect.js  which game is running (Ember's detector + Hyperfocus + games you added)
+//   lib/recorder.js    while a game runs (or "always record" is on): ffmpeg ddagrab + glint-helper multi-track audio
+//                      -> 1 s segment ring buffer in %TEMP%; the hotkey stream-copies the last N seconds into
+//                      Videos\Glint\<Game>\ (one AAC track per audio source, lib/tracks.js)
+//   lib/sessions.js    clips per game session -> auto-upload on game close, "open Glint when a game closes"
+//   lib/library.js     the local library (non-destructive trims + per-track mute/volume, upload state)
+//   lib/velora.js      Nookara sign-in + upload + the Glint backend (CONTRACT.md, incl. drafts)
+//   lib/overlay.js     the toasts + sound over the game (kept warm while recording: instant feedback)
+//   renderer/          the app window (library, trimmer, games, settings)
 const electron = require('electron');
 const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, shell, dialog, protocol, screen } = electron;
+// every HTTP call in this process goes through Chromium's network stack (lib/net.js) - before anything else loads
 const gnet = require('./lib/net');
 gnet.installGlobalFetch(electron);
+// no QUIC/HTTP3: big chunk uploads crawled and hit 408s over it; TCP (HTTP/2, 1.1) is what browsers fall back to anyway
 app.commandLine.appendSwitch('disable-quic');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -9,7 +22,10 @@ const os = require('os');
 const path = require('path');
 const { Readable } = require('stream');
 
+// one Glint at a time: a second launch just shows the first one's window
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+const insight = require('./lib/insight'); // anonymous usage + crash reports (tray menu turns it off)
+insight.start({ app: 'glint' });
 app.setAppUserModelId('net.ikelene.glint');
 protocol.registerSchemesAsPrivileged([{ scheme: 'glint-media', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, bypassCSP: false } }]);
 
@@ -31,29 +47,30 @@ const capture = require('./lib/capture');
 
 const DATA = app.getPath('userData');
 const SOUNDS_DIR = path.join(DATA, 'sounds');
-const APPICONS = path.join(DATA, 'appicons');
+const APPICONS = path.join(DATA, 'appicons'); // custom app audio sources: their exe icon as PNG
 const LOG = path.join(DATA, 'glint.log');
 function log(...a) {
   const line = `${new Date().toISOString()} ${a.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`;
-  try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 2 << 20) fs.renameSync(LOG, LOG + '.old'); fs.appendFileSync(LOG, line); } catch {  }
+  try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 2 << 20) fs.renameSync(LOG, LOG + '.old'); fs.appendFileSync(LOG, line); } catch { /* fine */ }
 }
 
 let settings, library, recorder, games, velora, updater;
 let win = null, tray = null, quitting = false;
 let encoders = ['libx264'];
-let monitor = null;
-let lastGame = null;
+let monitor = null;        // { idx, x, y, w, h } of what's being recorded
+let lastGame = null;       // the game that was being recorded (clips in the grace period after it closes keep its name)
 let stopTimer = null, monitorTimer = null, reconcileTimer = null;
 let hotkeyReg = null, hotkeyError = null;
-let wantedSince = 0;
-let idleOffer = null, idleToastAt = 0, forcePopupKey = null;
-let pendingHighlight = null;
+let wantedSince = 0;       // when recording was first wanted ("Recording is starting..." vs "paused")
+let idleOffer = null, idleToastAt = 0, forcePopupKey = null; // the not-recording hotkey flow (lib/hotkeyflow.js)
+let pendingHighlight = null; // { ids, game } shown when the window opens
 const sessions = new Sessions();
-const uploads = new Map();
+const uploads = new Map(); // clipId -> { controller, progress, stage, chunks, sent, size, kind }
 
 const clipsDir = () => settings.get().clipsDir || path.join(app.getPath('videos'), 'Glint');
 const send = (ch, payload) => { if (win && !win.isDestroyed()) win.webContents.send(ch, payload); };
 
+// ── recording: on while a game runs (or always), off a little after it closes ──
 function recordingWanted() { return !!games.current || settings.get().alwaysRecord; }
 async function findMonitor() {
   const pids = games.current ? games.current.pids.join(',') : '';
@@ -62,8 +79,9 @@ async function findMonitor() {
   const sf = d.scaleFactor || 1;
   return { idx: 0, x: d.bounds.x * sf, y: d.bounds.y * sf, w: Math.round(d.bounds.width * sf), h: Math.round(d.bounds.height * sf) };
 }
-let hasGfx = null, gfxCheck = Promise.resolve();
-const gfxStalled = new Set();
+// window vs monitor capture (lib/capture.js); logged whenever the decision changes
+let hasGfx = null, gfxCheck = Promise.resolve(); // does the bundled ffmpeg have gfxcapture (checked once at start)
+const gfxStalled = new Set();  // windows that gave no frames through window capture -> region capture for them
 let lastCapLog = '';
 function captureDecision() {
   const s = settings.get();
@@ -94,17 +112,18 @@ async function doRefresh() {
     setHotkey(settings.get().hotkey);
     overlay.warm(monitor, settings.get().overlayCorner);
     clearInterval(monitorTimer);
-    monitorTimer = setInterval(async () => {
+    monitorTimer = setInterval(async () => { // the game moved to another monitor?
       if (!recorder.recording || !games.current) return;
       const m = await findMonitor();
       const moved = m.idx !== monitor?.idx || m.w !== monitor?.w || m.h !== monitor?.h;
       monitor = m;
-      recorder.start(recorderOpts());
+      recorder.start(recorderOpts()); // (no restart unless the capture really changed: window mode follows moves / resizes itself)
       if (moved) overlay.warm(monitor);
     }, 8000);
     return { started: !wasRecording };
   }
   if (recorder.recording && !stopTimer) {
+    // the game closed: keep the buffer a bit so a clip of the ending still works
     stopTimer = setTimeout(() => {
       stopTimer = null;
       if (!recordingWanted()) { recorder.stop(); clearInterval(monitorTimer); wantedSince = 0; pushStatus(); }
@@ -120,15 +139,17 @@ function status() {
     hotkey: settings.get().hotkey, hotkeyError, monitor,
   };
 }
+// the voice sources being recorded, for the popup when a game starts
 function voiceNote() {
   const v = tracks.planTracks(settings.get(), games.current?.root || 0).filter(tracks.isVoice).map(t => t.label);
   return v.length ? ` · Also recording: ${v.join(', ')}` : '';
 }
 function pushStatus() { send('glint:status', status()); updateTray(); }
 
+// ── the hotkey: registered the whole time Glint runs (1.1.5) - pressing it while not recording explains why ──
 function setHotkey(accel) {
   if (accel === hotkeyReg) return;
-  if (hotkeyReg) { try { globalShortcut.unregister(hotkeyReg); } catch {  } hotkeyReg = null; }
+  if (hotkeyReg) { try { globalShortcut.unregister(hotkeyReg); } catch { /* fine */ } hotkeyReg = null; }
   if (!accel) return;
   try {
     if (globalShortcut.register(accel, () => clipPressed('hotkey'))) { hotkeyReg = accel; hotkeyError = null; }
@@ -141,6 +162,7 @@ function testHotkey(accel) {
   try { const ok = globalShortcut.register(accel, () => {}); if (ok) globalShortcut.unregister(accel); return ok ? null : 'in_use'; } catch { return 'invalid'; }
 }
 
+// ── the clip sound (preloaded in the overlay) ──
 function soundSrc(s = settings.get()) {
   if (s.sound === 'off') return null;
   if (s.sound === 'custom' && s.customSound) return `glint-media://sound/custom?v=${encodeURIComponent(s.customSound)}-${fileStamp(path.join(SOUNDS_DIR, s.customSound))}`;
@@ -149,17 +171,19 @@ function soundSrc(s = settings.get()) {
 const fileStamp = f => { try { return Math.round(fs.statSync(f).mtimeMs); } catch { return 0; } };
 function syncSound() { const s = settings.get(); const src = soundSrc(s); overlay.setSound({ src, volume: s.soundVolume / 100, nope: s.sound === 'off' ? null : 'sounds/nope.wav' }); }
 
+// ── saving clips: instant feedback at keypress, the actual save queued behind it ──
 function toast(t) {
   const s = settings.get();
   overlay.toast({ show: s.overlay, corner: s.overlayCorner, rect: monitor, accent: velora.me?.color || null, ...t });
 }
 const fmtLen = sec => { const s = Math.round(sec); return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${s}s`; };
-const saveQueue = [];
+const saveQueue = [];   // presses waiting for the one in progress
 let saving = false;
 let pressSeq = 0;
 function clipPressed(source) {
   const s = settings.get();
   if (!recorder.recording) { notRecordingPressed(source); return { error: 'not_recording' }; }
+  // the moment is locked in NOW: sound + "Clip captured" on this very tick, ffmpeg work afterwards
   const g = games.current || lastGame || { key: 'desktop', name: 'Desktop', image: '' };
   const press = { at: Date.now(), id: `c${++pressSeq}`, game: { key: g.key, name: g.name, image: g.image || '' }, length: s.clipLength, source };
   const queued = saveQueue.length + (saving ? 1 : 0);
@@ -168,6 +192,7 @@ function clipPressed(source) {
   runQueue();
   return { ok: true, queued: true };
 }
+// not recording: say why (+ offer to start recording the app in front; a 2nd press within 5 s does it)
 async function notRecordingPressed(source) {
   const s = settings.get();
   let fg = null;
@@ -179,11 +204,11 @@ async function notRecordingPressed(source) {
     idleOffer = null;
     const r = await addCustomGame(d.app.path, d.app.name);
     if (r.error) { toast({ id: 'idle', kind: 'error', title: "Couldn't add it", detail: r.error, rect: fg?.mon || monitor }); return; }
-    forcePopupKey = `c:${r.game.id}`;
+    forcePopupKey = `c:${r.game.id}`; // the "Glint is recording" popup shows even if that popup is turned off
     toast({ id: 'idle', kind: 'game', title: 'Starting to record', game: r.game.name, icon: r.game.icon || '', detail: `${r.game.name} is on your games list now`, rect: fg?.mon || monitor });
     return;
   }
-  if (!d.toast) return;
+  if (!d.toast) return; // mashing the key: one toast is enough
   idleToastAt = now;
   idleOffer = d.offer ? { path: d.offer.path, exe: d.offer.exe, at: now } : null;
   toast({ id: 'idle', kind: 'idle', title: 'Not recording', detail: d.reason, hint: d.offer ? `Press ${s.hotkey} again within 5 s to start recording ${d.offer.exe}` : '', rect: fg?.mon || monitor, sound: s.sound !== 'off' ? 'nope' : false });
@@ -194,9 +219,9 @@ async function addCustomGame(p, name) {
   const have = list.find(g => g.path && g.path.toLowerCase() === p.toLowerCase());
   if (have) { games.scan().catch(() => {}); return { game: have, existed: true }; }
   let icon = '';
-  try { icon = (await app.getFileIcon(p, { size: 'large' })).toDataURL(); } catch {  }
+  try { icon = (await app.getFileIcon(p, { size: 'large' })).toDataURL(); } catch { /* no icon */ }
   const g = { id: Math.random().toString(36).slice(2, 10), name: String(name || path.basename(p, '.exe')).slice(0, 80), path: p, exe: path.basename(p), icon };
-  applySettings({ customGames: [...list, g] });
+  applySettings({ customGames: [...list, g] }); // (re-scans: it's running, so recording starts right away)
   return { game: g };
 }
 async function runQueue() {
@@ -217,6 +242,7 @@ async function saveClip(p) {
   try {
     const out = clipPath(clipsDir(), p.game.name);
     const r = await recorder.saveClip(p.length, out, s.audioOffsetMs, p.at);
+    // a windowed game recorded as the whole monitor: remember where its window was (the editor's "Game window" crop)
     const windowRect = recorder.session?.cap?.mode === 'monitor' && games.current ? capture.windowRectInClip(monitor, r.width, r.height) : null;
     const clip = library.add({ file: r.file, duration: r.duration, width: r.width, height: r.height, trim: r.trim, audioTracks: r.audioTracks, windowRect, game: { key: p.game.key, name: p.game.name, icon: p.game.image } });
     const len = r.trim ? r.trim.out - r.trim.in : r.duration;
@@ -238,6 +264,7 @@ async function makeThumb(clip) {
   try { await ff.run(ffargs.thumbArgs(clip.file, at, library.thumbPath(clip.id), 480, 4)); } catch (e) { log('[thumb]', e.message); }
 }
 
+// ── game sessions: detected popup, auto-upload on close, open Glint on close ──
 async function onGameChange(g) {
   log('[games]', g ? `${g.name} (${g.source || 'ember'})` : 'none');
   if (g) lastGame = { key: g.key, name: g.name, image: g.image || '' };
@@ -257,6 +284,7 @@ async function onGameChange(g) {
   void r;
 }
 
+// ── local media for the renderer (range requests, so the trimmer can seek) ──
 function mediaFile(kind, id, sub) {
   if (kind === 'appicon') return /^[\w-]{1,40}$/.test(id) ? path.join(APPICONS, `${id}.png`) : null;
   if (kind === 'sound') { const s = settings.get(); return id === 'custom' && s.customSound ? path.join(SOUNDS_DIR, s.customSound) : null; }
@@ -289,6 +317,7 @@ async function serveMedia(req) {
   }
   return new Response(Readable.toWeb(fs.createReadStream(file)), { status: 200, headers: { 'Content-Type': type, 'Content-Length': String(st.size), 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' } });
 }
+// per-track preview audio (stream copies, made once per clip on first open of the trimmer)
 const trackFile = (id, k) => path.join(library.thumbs, `${id}-a${k}.m4a`);
 async function ensureTracks(id) {
   const c = library.get(id);
@@ -301,6 +330,7 @@ async function ensureTracks(id) {
   return list.map(t => t.index);
 }
 
+// ── exports + uploads ──
 function sourceKbps(clip) { const d = clip.duration || 1; return Math.round((ff.fileSize(clip.file) * 8) / d / 1000); }
 function exportEncoder() { const s = settings.get().encoder; return s !== 'auto' && encoders.includes(s) ? s : encoders[0] || 'libx264'; }
 async function exportMp4(clip, out, onProgress, signal, edits) {
@@ -338,6 +368,7 @@ async function makeUploadThumb(clip, trim, crop = null) {
   return null;
 }
 const cancelled = () => Object.assign(new Error('cancelled'), { code: 'cancelled' });
+// a job the window can watch: stage 'rendering' (progress) -> 'uploading' (progress, sent/size bytes) -> 'publishing'
 function newJob(id, extra) {
   const job = { controller: new AbortController(), progress: 0, stage: 'preparing', chunks: 1, sent: 0, size: 0, ...extra };
   uploads.set(id, job);
@@ -345,6 +376,8 @@ function newJob(id, extra) {
   job.tell();
   return job;
 }
+// render (if needed) + chunked Nookara upload -> { url, file, info } with job progress; throws 'cancelled' when aborted
+// what the clip's source is (for compression plans + size estimates), cached per clip
 const sourceCache = new Map();
 async function clipSource(clip) {
   const k = `${clip.id}:${ff.fileSize(clip.file)}`;
@@ -354,6 +387,7 @@ async function clipSource(clip) {
   sourceCache.set(k, s);
   return s;
 }
+// the compressed render (lib/compress.js); a GPU path that fails is retried on the CPU once
 async function compressTo(clip, out, { preset, custom, draft, edits }, onProgress, signal) {
   const source = await clipSource(clip);
   const base = { src: clip.file, out, preset, custom, source, duration: clip.duration, trim: edits?.trim !== undefined ? edits.trim : clip.trim, crop: edits?.crop !== undefined ? edits.crop : clip.crop || null, audioTracks: edits?.audioTracks || tracks.normalizeTracks(clip.audioTracks), encoder: exportEncoder(), draft };
@@ -383,6 +417,7 @@ async function renderAndSend(clip, job, { draft, edits, tmp }) {
   return { url: up.url, info };
 }
 const cleanupApi = () => ({ myClips: () => velora.myClips(), deleteClip: (id, m) => velora.deleteClip(id, m), mediaList: () => velora.mediaList(), deleteMedia: id => velora.deleteMedia(id) });
+// tracks as the backend wants them; app tracks carry {exe, name} + their icon (PNG data URL <= 16 KB, CONTRACT v1.1.4)
 function appIconData(appId) {
   try { const b = fs.readFileSync(path.join(APPICONS, `${appId}.png`)); return b.length * 1.37 <= 16 * 1024 ? `data:image/png;base64,${b.toString('base64')}` : null; } catch { return null; }
 }
@@ -412,8 +447,8 @@ async function upload(id, opts = {}) {
   const job = newJob(id, { auto: !!opts.auto, visibility, title, kind: 'upload', preset, custom: opts.custom || s0.uploadCustom });
   const tmp = path.join(os.tmpdir(), `glint-upload-${id}-${Date.now()}.mp4`);
   const state = { mediaUrl: null, clipId: null };
-  const plan = tracks.uploadPlan(clip.audioTracks, { states: opts.trackStates || null, stripVoice: !!(opts.auto || opts.voiceOff) });
-  if (opts.trackStates && Array.isArray(clip.audioTracks)) library.update(id, { audioTracks: plan.tracks.map(t => (plan.removed.includes(t.index) ? tracks.normalizeTracks(clip.audioTracks).find(x => x.index === t.index) : t)) });
+  // the tracks that are on in the timeline go up, nothing else; an auto-upload leaves voices out (lib/tracks.js uploadPlan)
+  const plan = tracks.uploadPlan(clip.audioTracks, { stripVoice: !!(opts.auto || opts.voiceOff) });
   const keptFile = `${tmp}.kept.mp4`;
   try {
     let source = clip;
@@ -427,6 +462,7 @@ async function upload(id, opts = {}) {
     if (job.controller.signal.aborted) throw cancelled();
     job.stage = 'publishing'; job.tell();
     const thumbnail = await makeUploadThumb(clip);
+    // game icon: an https URL (Discord / Steam / Hyperfocus) or a small PNG data URL (games you added yourself)
     const gi = clip.game.icon || '';
     const icon = /^https:\/\//.test(gi) || (/^data:image\/(png|jpeg|webp);base64,/.test(gi) && gi.length < 170000) ? gi : undefined;
     const trim = draft ? contractTrim(clip.trim, clip.duration) : null;
@@ -456,6 +492,7 @@ async function upload(id, opts = {}) {
     fsp.rm(keptFile, { force: true }).catch(() => {});
   }
 }
+// background uploads (auto-upload), one at a time
 const autoQueue = [];
 let autoBusy = false;
 function queueAutoUpload(ids) {
@@ -476,6 +513,8 @@ async function runAuto() {
   } finally { autoBusy = false; }
 }
 
+// Edits made in the app editor on a clip whose upload is a draft are PATCHed to the server draft (debounced), so the
+// latest edit wins on publish whether it was made here or on the web. Never blocks local editing: a failure is a quiet snack.
 const draftSyncTimers = new Map();
 function scheduleDraftSync(id) {
   clearTimeout(draftSyncTimers.get(id));
@@ -496,6 +535,7 @@ async function syncDraft(id) {
   const now = library.get(id);
   if (!now?.upload || now.upload.id !== c.upload.id) return;
   library.update(id, { upload: { ...now.upload, sentTrim: p.sentTrim, sentTracks: p.sentTracks, sentCrop: p.sentCrop } });
+  // edited again while this PATCH was in flight -> sync the newer state too
   if (draftSyncPayload(library.get(id), { contractTrim, contractTracks })) scheduleDraftSync(id);
 }
 
@@ -517,6 +557,7 @@ async function publishDraft(id, opts = {}) {
   const tmp = path.join(os.tmpdir(), `glint-publish-${id}-${Date.now()}.mp4`);
   const state = { mediaUrl: null, clipId: null };
   try {
+    // the draft's current edit state on the server (the web editor may have changed it)
     let remote = null;
     try { remote = (await velora.myClips()).find(x => x && String(x.id) === String(c.upload.id)) || null; } catch { remote = null; }
     const edits = draftEdits(c, remote);
@@ -535,8 +576,9 @@ async function publishDraft(id, opts = {}) {
     return { ok: true, url: cl.url || c.upload.url, fromWeb: edits.fromWeb };
   } catch (e) {
     const wasCancel = isCancel(e) || job.controller.signal.aborted;
+    // a cancelled publish: the draft stays a draft; only the freshly uploaded render is removed (never the draft's clip)
     if (wasCancel && state.mediaUrl) {
-      try { const m = (await velora.mediaList()).find(u => u && u.url === state.mediaUrl); if (m) await velora.deleteMedia(m.id); } catch {  }
+      try { const m = (await velora.mediaList()).find(u => u && u.url === state.mediaUrl); if (m) await velora.deleteMedia(m.id); } catch { /* best effort */ }
     }
     if (!wasCancel) log('[publish]', id, e.code || e.message, e.status || '');
     return { error: wasCancel ? 'Publish cancelled - it is still a draft.' : uploadError(e), cancelled: wasCancel };
@@ -545,6 +587,7 @@ async function publishDraft(id, opts = {}) {
     fsp.rm(tmp, { force: true }).catch(() => {});
   }
 }
+// the original clip file is gone from this PC: let the server render it (POST /clips/:id/publish), polled until ready
 async function publishOnServer(id, visibility, title) {
   const c = library.get(id);
   const job = newJob(id, { visibility, title, kind: 'publish', stage: 'server' });
@@ -578,6 +621,7 @@ async function reconcile() {
   try { if (library.reconcile(await velora.myClips())) send('glint:library', { changed: '*' }); } catch (e) { log('[reconcile]', e.status ? `${e.code} (${e.status})` : gnet.describe(e)); }
 }
 
+// ── window + tray ──
 function createWindow(show = true) {
   if (win && !win.isDestroyed()) {
     if (show) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
@@ -598,7 +642,7 @@ function createWindow(show = true) {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 function openExternal(url) {
-  try { const u = new URL(url); if (u.protocol === 'https:' && /(^|\.)ikelene\.(net|dev)$/.test(u.hostname)) shell.openExternal(u.href); } catch {  }
+  try { const u = new URL(url); if (u.protocol === 'https:' && /(^|\.)ikelene\.(net|dev)$/.test(u.hostname)) shell.openExternal(u.href); } catch { /* not a link we open */ }
 }
 function trayIcon() { return nativeImage.createFromPath(path.join(__dirname, 'assets', recorder?.recording ? 'tray-rec.png' : 'tray.png')); }
 function updateTray() {
@@ -612,11 +656,12 @@ function updateTray() {
     { type: 'separator' },
     { label: st.recording ? `Recording: ${st.game ? st.game.name : 'Desktop'}` : 'Not recording (no game running)', enabled: false },
     { label: `Save clip now (${s.hotkey})`, enabled: !!st.recording, click: () => clipPressed('tray') },
-    { label: 'Stop recording voices', enabled: !!(s.mic || s.audioDesktop || Object.values(s.audioApps || {}).some(Boolean)), click: () => { applySettings({ mic: false, audioDesktop: false, audioApps: { discord: false, fluxer: false, ember: false } }); send('glint:settings', settings.get()); } },
+    { label: 'Stop recording voices', enabled: !!(s.mic || s.audioDesktop || ['discord', 'fluxer', 'ember'].some(k => s.audioApps?.[k])), click: () => { applySettings({ mic: false, audioDesktop: false, audioApps: { discord: false, fluxer: false, ember: false } }); send('glint:settings', settings.get()); } },
     { label: 'Always record (even without a game)', type: 'checkbox', checked: s.alwaysRecord, click: i => { applySettings({ alwaysRecord: i.checked }); } },
     { type: 'separator' },
     { label: 'Open clips folder', click: () => { fs.mkdirSync(clipsDir(), { recursive: true }); shell.openPath(clipsDir()); } },
     ...(updater?.state?.state === 'ready' ? [{ label: `Restart to update (${updater.state.version})`, click: () => installUpdate() }] : []),
+    { label: 'Share anonymous usage and crash reports', type: 'checkbox', checked: insight.enabled(), click: item => { insight.setEnabled(item.checked); updateTray(); } },
     { label: 'Quit Glint', click: () => { quitting = true; app.quit(); } },
   ]));
 }
@@ -625,6 +670,7 @@ const busyReason = () => (velora?.flow ? 'sign-in' : uploads.size ? 'upload' : s
 function installUpdate() {
   const why = busyReason();
   if (why) {
+    // finish what's happening first, then install (checked every few seconds)
     send('glint:notice', { kind: 'update-wait', why });
     if (!installWhenIdle) installWhenIdle = setInterval(() => { if (!busyReason()) { clearInterval(installWhenIdle); installWhenIdle = null; installUpdate(); } }, 3000);
     return false;
@@ -647,11 +693,12 @@ function applySettings(patch) {
   if (s.startWithWindows !== before.startWithWindows) applyLoginItem();
   if (s.sound !== before.sound || s.customSound !== before.customSound || s.soundVolume !== before.soundVolume) syncSound();
   if (JSON.stringify(s.customGames) !== JSON.stringify(before.customGames)) games.scan().catch(() => {});
-  refreshRecording();
+  refreshRecording(); // restarts the capture only if its options changed
   updateTray();
   return { settings: s };
 }
 
+// ── IPC (only from our own window) ──
 function handle(ch, fn) {
   ipcMain.handle(ch, async (e, ...args) => {
     if (!win || e.sender !== win.webContents) return null;
@@ -663,7 +710,7 @@ const iconCache = new Map();
 async function exeIcon(p) {
   if (iconCache.has(p)) return iconCache.get(p);
   let icon = '';
-  try { icon = (await app.getFileIcon(p, { size: 'normal' })).toDataURL(); } catch {  }
+  try { icon = (await app.getFileIcon(p, { size: 'normal' })).toDataURL(); } catch { /* none */ }
   iconCache.set(p, icon);
   return icon;
 }
@@ -739,6 +786,7 @@ function registerIpc() {
   handle('upload:start', (id, opts) => upload(id, opts));
   handle('upload:cancel', id => { uploads.get(id)?.controller.abort(); return true; });
   handle('upload:publish', (id, opts) => publishDraft(id, opts));
+  // the upload dialog: estimated size for a preset (+ the account's space)
   handle('upload:estimate', async (id, o = {}) => {
     const c = library.get(id);
     if (!c || !fs.existsSync(c.file)) return null;
@@ -784,6 +832,8 @@ function registerIpc() {
     running: (games.running || []).map(g => ({ key: g.key, name: g.name, image: g.image, source: g.source })),
     custom: settings.get().customGames,
   }));
+  // "Game not detected?": running programs with a window (+ title + icon); refresh = a fresh process scan
+  // custom app audio sources (Settings > Audio > Add an app)
   handle('audioApps:add', async ({ path: p, name }) => {
     if (typeof p !== 'string' || !/\.exe$/i.test(p)) return { error: 'Pick a program (.exe).' };
     const s = settings.get();
@@ -792,6 +842,7 @@ function registerIpc() {
     if (s.audioCustomApps.some(a => a.exe.toLowerCase() === exe.toLowerCase())) return { error: `${exe} is already on the list.` };
     if (tracks.planTracks({ ...s, audioCustomApps: [] }, 1).length + s.audioCustomApps.filter(a => a.enabled).length >= tracks.MAX_TRACKS) return { error: 'That would be more than 8 audio tracks - turn another source off first.' };
     const id = Math.random().toString(36).slice(2, 10);
+    // the exe's real icon, cached as a small PNG (normal = 32 px; it has to fit in 16 KB for uploads)
     try {
       await fsp.mkdir(APPICONS, { recursive: true });
       let img = await app.getFileIcon(p, { size: 'normal' });
@@ -838,6 +889,7 @@ function registerIpc() {
 let reconcileAt = 0;
 function reconcileSoon() { if (Date.now() - reconcileAt > 60000) { reconcileAt = Date.now(); reconcile(); } }
 
+// ── start ──
 app.on('second-instance', () => createWindow(true));
 app.whenReady().then(async () => {
   settings = new Settings(DATA);
@@ -849,8 +901,8 @@ app.whenReady().then(async () => {
   protocol.handle('glint-media', serveMedia);
   registerIpc();
   syncSound();
-  setHotkey(settings.get().hotkey);
-  overlay.warm(null, settings.get().overlayCorner);
+  setHotkey(settings.get().hotkey); // always on (1.1.5)
+  overlay.warm(null, settings.get().overlayCorner); // instant toasts, recording or not
 
   const hidden = process.argv.includes('--hidden') && settings.get().startMinimized;
   createWindow(!hidden);
@@ -867,10 +919,11 @@ app.whenReady().then(async () => {
   recorder.on('encoder-failed', ({ encoder, why }) => { log(`[recorder] ${encoder} failed, falling back`, why); send('glint:notice', { kind: 'encoder', encoder }); });
   games.on('log', m => log(m));
   games.on('change', g => { onGameChange(g).catch(e => log('[games]', e.message)); });
-  games.on('pids', () => { refreshRecording(); pushStatus(); });
+  games.on('pids', () => { refreshRecording(); pushStatus(); }); // (the game's root process changed: audio follows it)
 
   if (!ff.ready()) log('[start] ffmpeg or glint-helper missing!');
   await Recorder.cleanStale();
+  // which encoder + capture chain works on THIS PC: ~1 s of the real screen capture per chain (cached per GPU + driver)
   ff.detectCaptureEncoders(path.join(DATA, 'encoder-probe.json')).then(r => {
     encoders = r.list.map(x => x.encoder);
     recorder.setEncoders(encoders, Object.fromEntries(r.list.map(x => [x.encoder, x.chain])));
@@ -884,14 +937,14 @@ app.whenReady().then(async () => {
   reconcileTimer = setInterval(reconcile, 10 * 60 * 1000);
   setTimeout(reconcile, 5000);
 });
-app.on('window-all-closed', e => e.preventDefault?.());
+app.on('window-all-closed', e => e.preventDefault?.()); // lives in the tray
 app.on('before-quit', () => {
   quitting = true;
-  try { globalShortcut.unregisterAll(); } catch {  }
+  try { globalShortcut.unregisterAll(); } catch { /* fine */ }
   recorder?.stop();
   games?.stop();
   overlay.stopAll();
   library?.flush();
   clearInterval(reconcileTimer);
-  if (updater?.ready) updater.run(false);
+  if (updater?.ready) updater.run(false); // a downloaded update installs on quit
 });

@@ -2,8 +2,7 @@
   "name": "glint-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Glint clip backend + web viewer (clips.nookara.cc).",
-  "license": "AGPL-3.0-only",
+  "description": "Glint clip backend + web viewer (clips.nookara.cc). better-sqlite3 is vendored on the box by deploy.sh (229 has no npm/compiler).",
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",

@@ -1,3 +1,4 @@
+// Fake Nookara (auth, media list/delete, lookup, uploads incl. chunk+finalize, file serving) + app bootstrap for tests.
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -39,13 +40,13 @@ function createFake(tmp) {
       tokC: { id: 9, username: 'carol', rank: 'free', pfp_url: null, color: null, scopes: 4097 },
     },
     media: { 7: [], 8: [], 9: [] },
-    files: new Map(),
+    files: new Map(),   // filename -> local path ('' = exists but empty)
     sessions: new Map(),
     nextMediaId: 5000,
     deleteFails: false,
-    redirects: new Map(),
-    chunkStatus: 200,
-    revoked: new Set(),
+    redirects: new Map(), // filename -> Location the home host answers with
+    chunkStatus: 200,   // force a status on /media/video/chunk (413, 401 ...)
+    revoked: new Set(), // tokens that validate but are rejected by upload endpoints
     deletes: [],
     profiles: {
       alice: { id: 7, username: 'alice', pfp_url: `${PUB}/uploads/pfp/a.png`, color: '#cb865d', bio: 'hi', created_at: '2025-01-01T00:00:00Z' },
@@ -111,7 +112,7 @@ function createFake(tmp) {
         return p ? send(200, p) : send(404, {});
       }
       if ((m = /^\/uploads\/videos\/([^?]+)$/.exec(req.url))) {
-        if (fake.redirects.has(m[1])) { res.writeHead(302, { Location: fake.redirects.get(m[1]) }); return res.end(); }
+        if (fake.redirects.has(m[1])) { res.writeHead(302, { Location: fake.redirects.get(m[1]) }); return res.end(); } // (file moved to the CDN)
         if (!fake.files.has(m[1])) { res.writeHead(404); return res.end(); }
         const p = fake.files.get(m[1]);
         const size = p ? fs.statSync(p).size : 0;
@@ -139,7 +140,7 @@ async function startAll() {
     dataDir: path.join(tmp, 'data'), downloadDir: path.join(tmp, 'dl'), webDir,
     veloraApi: `http://127.0.0.1:${fake.server.address().port}`,
     veloraPublic: PUB, mediaPrefix: `${PUB}/uploads/videos/`,
-    cdnFetchBase: `http://127.0.0.1:${fake.server.address().port}`,
+    cdnFetchBase: `http://127.0.0.1:${fake.server.address().port}`, // CDN files are fetched from the fake too
     publicBase: 'https://ikelene.net/glint', basePath: '/glint',
     headTtlMs: 0, mediaListTtlMs: 0, nice: 0, ffThreads: 2, apiRateMax: 1e6,
   };
@@ -165,6 +166,7 @@ async function startAll() {
   return { tmp, fake, cfg, db, made, base, req, stop };
 }
 
+// 4 s 640x360 test pattern + two AAC tracks titled Game / Mic
 function makeSample(dir, name = 'sample.mp4', { tracks = 2, seconds = 4 } = {}) {
   const out = path.join(dir, name);
   const args = ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc=size=640x360:rate=30:duration=${seconds}`];

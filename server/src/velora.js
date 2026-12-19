@@ -1,3 +1,5 @@
+// Thin client for the parts of Nookara's public API Glint uses. Glint never stores tokens: they only live in this
+// process's memory as a sha256 key of the validation cache.
 const crypto = require('crypto');
 
 class VeloraError extends Error {
@@ -10,11 +12,12 @@ class VeloraError extends Error {
 }
 
 function createVelora(cfg) {
-  const tokenCache = new Map();
-  const lookupCache = new Map();
-  const mediaListCache = new Map();
+  const tokenCache = new Map(); // sha256(token) -> { user, exp } | { invalid, exp }
+  const lookupCache = new Map(); // username_lc -> { data, exp }
+  const mediaListCache = new Map(); // sha256(token) -> { uploads, exp }
 
   const keyOf = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+  // Nookara only takes a Glint app token from Glint's own address, and these calls come from this server, not a browser
   const appOrigin = new URL(cfg.publicBase).origin;
 
   async function call(method, pathname, { token, ip, body, timeoutMs = 8000 } = {}) {
@@ -31,6 +34,7 @@ function createVelora(cfg) {
     return { status: res.status, data };
   }
 
+  // -> user object | null (invalid). Throws VeloraError for tos/banned/upstream failure.
   async function validate(token, ip) {
     if (!token || typeof token !== 'string' || token.length > 512) return null;
     const k = keyOf(token);
@@ -66,6 +70,10 @@ function createVelora(cfg) {
     return user;
   }
 
+  // old-host upload url -> the same file on the current public host
+  // A clip's video file can be named on the home host (https://nookara.cc/uploads/videos/<file>, or the pre-move velora.ikelene.net) or on the
+  // CDN (https://cdn.nookara.cc/uploads/videos/<file>): same file. parseMedia -> { name, cdn } | null for anything else (look-alike hosts,
+  // other paths, odd file names); mediaKey = '/uploads/videos/<file>' (what two urls of one file share), null if it isn't a media url.
   const MEDIA_NAME = /^[A-Za-z0-9._-]+\.(mp4|webm|mov|mkv)$/i;
   function parseMedia(u) {
     if (typeof u !== 'string') return null;
@@ -78,14 +86,17 @@ function createVelora(cfg) {
   }
   function mediaKey(u) { const p = parseMedia(u); return p ? '/uploads/videos/' + p.name : null; }
   function sameMedia(a, b) { const k = mediaKey(a); return !!k && k === mediaKey(b); }
+  // where to GET / HEAD the file from: a home-host file through the local app (never the internet), a CDN file from the CDN
   function sourceOf(p) { return p.cdn ? (cfg.cdnFetchBase || cfg.cdnPublic) + '/uploads/videos/' + p.name : cfg.veloraApi + '/uploads/videos/' + p.name; }
+  // fetch a media file (no redirects followed blindly). A home-host file the app has moved to the CDN answers 3xx: follow that ONE hop,
+  // and only when it lands on exactly this file on the CDN (so Nookara needn't special-case the Glint/ User-Agent).
   async function fetchMedia(p, init) {
     let res = await fetch(sourceOf(p), { ...init, redirect: 'manual' });
     if (!p.cdn && [301, 302, 303, 307, 308].includes(res.status)) {
       let loc = null;
-      try { loc = new URL(res.headers.get('location') || '', cfg.veloraApi + '/uploads/videos/' + p.name); } catch {  }
+      try { loc = new URL(res.headers.get('location') || '', cfg.veloraApi + '/uploads/videos/' + p.name); } catch { /* no usable Location */ }
       if (loc && loc.origin + loc.pathname === cfg.cdnPublic + '/uploads/videos/' + p.name) {
-        try { await res.body?.cancel(); } catch {  }
+        try { await res.body?.cancel(); } catch { /* ignore */ }
         res = await fetch((cfg.cdnFetchBase || cfg.cdnPublic) + loc.pathname, { ...init, redirect: 'manual' });
       }
     }
@@ -94,6 +105,7 @@ function createVelora(cfg) {
 
   function canonUrl(u) { return u.startsWith(cfg.legacyPublic + '/') ? cfg.veloraPublic + u.slice(cfg.legacyPublic.length) : u; }
 
+  // -> [{id, type, filename, url (on the current host), size, created_at}]
   async function mediaList(token, ip, { fresh = false } = {}) {
     const k = keyOf(token);
     const hit = mediaListCache.get(k);
@@ -103,12 +115,15 @@ function createVelora(cfg) {
     catch (e) { throw new VeloraError(502, 'velora_unreachable', e.message); }
     if (r.status === 401) throw new VeloraError(401, 'unauthorized');
     if (r.status !== 200 || !r.data || !Array.isArray(r.data.uploads)) throw new VeloraError(502, 'velora_bad_response', r.status);
+    // Nookara still hands out upload urls on the old host (its BASE_URL), while posted urls are rewritten to the new one:
+    // put the list on the same host so every url comparison (create, replace, publish swap) lines up
     const uploads = r.data.uploads.map(u => (u && typeof u.url === 'string' ? { ...u, url: canonUrl(u.url) } : u));
     mediaListCache.set(k, { uploads, exp: Date.now() + cfg.mediaListTtlMs });
     if (mediaListCache.size > 2000) for (const [kk, v] of mediaListCache) if (v.exp < Date.now()) mediaListCache.delete(kk);
     return uploads;
   }
 
+  // -> true deleted / already gone. Throws on other failures.
   async function deleteMedia(token, ip, mediaId) {
     let r;
     try { r = await call('DELETE', `/media/${encodeURIComponent(mediaId)}`, { token, ip }); }
@@ -119,6 +134,8 @@ function createVelora(cfg) {
     throw new VeloraError(502, 'media_delete_failed', r.status);
   }
 
+  // anonymous public profile lookup (friends-only profiles come back limited, which is what we want)
+  // -> profile | null
   async function lookup(username, ip) {
     const lc = String(username).toLowerCase();
     const hit = lookupCache.get(lc);
@@ -135,8 +152,9 @@ function createVelora(cfg) {
     return data;
   }
 
+  // HEAD the media file. -> 'ok' | 'gone' | 'unknown' (network trouble: never treat as deleted)
   async function headMedia(videoUrl) {
-    const p = parseMedia(videoUrl);
+    const p = parseMedia(videoUrl); // (pre-move velora.ikelene.net rows are rewritten inside)
     if (!p) return 'unknown';
     try {
       const res = await fetchMedia(p, { method: 'HEAD', signal: AbortSignal.timeout(4000) });
@@ -146,6 +164,7 @@ function createVelora(cfg) {
     } catch { return 'unknown'; }
   }
 
+  // stream a Nookara media file to disk (from the local app, or from the CDN for a CDN url)
   async function download(videoUrl, dest, { maxBytes = 1.1 * 1024 ** 3 } = {}) {
     const p = parseMedia(videoUrl);
     if (!p) throw new VeloraError(400, 'invalid_video_url');
@@ -189,7 +208,7 @@ function createVelora(cfg) {
         const len = Math.min(chunkSize, size - i * chunkSize);
         const buf = Buffer.alloc(len);
         fs.readSync(fd, buf, 0, len, i * chunkSize);
-        const form = new FormData();
+        const form = new FormData(); // text fields first: Nookara's multer reads sessionId before the file lands
         form.append('sessionId', sessionId);
         form.append('chunkIndex', String(i));
         form.append('totalChunks', String(total));

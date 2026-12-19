@@ -1,3 +1,4 @@
+// The page the browser comes back to after a Nookara sign-in (lib/velora.js waitForGrant)
 require('./_electron-stub');
 const test = require('node:test');
 const assert = require('node:assert');

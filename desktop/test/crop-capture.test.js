@@ -45,14 +45,14 @@ test('crop -> MP4 export: re-encode even without a trim, crop in the graph next 
 
 test('crop -> compressed renders: crop before scale, presets scale from the cropped size; drafts keep the frame', () => {
   const SRC = { width: 2560, height: 1440, fps: 60, kbps: 20000 };
-  const k = { x: 0, y: 0, w: 1440, h: 1440 };
+  const k = { x: 0, y: 0, w: 1440, h: 1440 }; // 1:1
   const nv = c.compressArgs({ src: 'a', out: 'b', preset: 'balanced', source: SRC, duration: 10, crop: k, encoder: 'h264_nvenc' });
   assert.match(at(nv.args, '-filter_complex'), /^\[0:v:0\]crop=1440:1440:0:0,scale=1080:1080/);
   assert.equal(at(nv.args, '-hwaccel'), 'cuda');
-  assert.ok(!nv.args.includes('-hwaccel_output_format'));
+  assert.ok(!nv.args.includes('-hwaccel_output_format')); // crop needs system-memory frames
   assert.deepEqual([nv.plan.width, nv.plan.height], [1080, 1080]);
   const small = c.compressArgs({ src: 'a', out: 'b', preset: 'balanced', source: SRC, duration: 10, crop: { x: 0, y: 0, w: 800, h: 450 }, encoder: 'libx264' });
-  assert.match(at(small.args, '-filter_complex'), /^\[0:v:0\]crop=800:450:0:0,format=yuv420p\[vout\]/);
+  assert.match(at(small.args, '-filter_complex'), /^\[0:v:0\]crop=800:450:0:0,format=yuv420p\[vout\]/); // already smaller: no scale
   const draft = c.compressArgs({ src: 'a', out: 'b', preset: 'balanced', source: SRC, duration: 10, crop: k, encoder: 'h264_nvenc', draft: true });
   assert.ok(!draft.args.join(' ').includes('crop='));
   const est = c.estimate({ preset: 'balanced', source: SRC, duration: 10, crop: { x: 0, y: 0, w: 800, h: 450 }, fileSize: 25e6 });
@@ -80,6 +80,7 @@ test('capture decision: windowed -> gfxcapture of the window; fullscreen / setti
   const r = cap.decideCapture({ setting: 'window', mon: MON, hasGfx: true, stalled: true });
   assert.deepEqual([r.mode, r.x, r.y, r.width, r.height], ['region', 208, 230, 800, 450]);
   assert.equal(cap.decideCapture({ setting: 'window', mon: MON, hasGfx: false }).mode, 'region');
+  // a resize keeps the running window capture's size (gfxcapture scales into it) - no restart
   const resized = cap.decideCapture({ setting: 'window', mon: { ...MON, win: { ...MON.win, cw: 1200, ch: 700 } }, hasGfx: true, sticky: { hwnd: 777, width: 800, height: 450 } });
   assert.ok(cap.sameCapture(w, resized));
   assert.ok(!cap.sameCapture(r, cap.decideCapture({ setting: 'window', mon: { ...MON, win: { ...MON.win, cw: 1000 } }, hasGfx: false })));

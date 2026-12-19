@@ -1,9 +1,8 @@
 {
   "name": "glint",
   "productName": "Glint",
-  "version": "1.3.0",
+  "version": "1.4.1",
   "description": "Glint - game clips for Nookara",
-  "license": "AGPL-3.0-only",
   "author": "Ikelene",
   "main": "main.js",
   "private": true,

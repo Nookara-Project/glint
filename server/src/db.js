@@ -33,7 +33,8 @@ const CLIPS_SQL = `
       likes        INTEGER NOT NULL DEFAULT 0,
       comments     INTEGER NOT NULL DEFAULT 0
     )`;
-const LATE_COLS = { likes: 'INTEGER NOT NULL DEFAULT 0', comments: 'INTEGER NOT NULL DEFAULT 0', crop: 'TEXT'  };
+// columns added after a table already exists in the wild (ADD COLUMN, no rebuild needed)
+const LATE_COLS = { likes: 'INTEGER NOT NULL DEFAULT 0', comments: 'INTEGER NOT NULL DEFAULT 0', crop: 'TEXT' /* v1.1.8 JSON {x,y,w,h} source px */ };
 const COLS = ['id', 'user_id', 'video_url', 'media_id', 'title', 'game', 'game_key', 'game_icon', 'duration', 'width', 'height',
   'visibility', 'has_thumb', 'views', 'created_at', 'status', 'last_checked', 'gone_at'];
 
@@ -56,6 +57,7 @@ function open(dataDir) {
   const cur = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='clips'").get();
   if (!cur) db.exec(CLIPS_SQL);
   else if (!cur.sql.includes("'draft'")) {
+    // v1.0 -> v1.1: CHECK constraints can't be altered, so rebuild the table
     db.transaction(() => {
       db.exec('ALTER TABLE clips RENAME TO clips_v10');
       db.exec(CLIPS_SQL);
@@ -86,6 +88,7 @@ function open(dataDir) {
     CREATE INDEX IF NOT EXISTS clips_top ON clips(status, visibility, views);
     CREATE INDEX IF NOT EXISTS clips_game ON clips(game_key);
   `);
+  // a render can't survive a restart (the caller's token only lived in memory)
   db.prepare("UPDATE clips SET job_status='failed', job_error='interrupted' WHERE job_status='rendering'").run();
   return db;
 }

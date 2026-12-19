@@ -1,3 +1,4 @@
+// v1.1: drafts, edit proxies, publish jobs, likes, comments, search, Ember meta.
 const test = require('node:test');
 const { before, after } = test;
 const assert = require('node:assert');
@@ -31,6 +32,7 @@ test('drafts: validation, visibility rules, patch edit state', async () => {
   assert.strictEqual(r.json.error, 'invalid_audio_tracks');
 
   const d = await create('tokA', 7, { visibility: 'draft', trim: { start: 0.5, end: 3.5 }, audioTracks: tracks2, title: 'Secret draft' });
+  // invisible to everyone else
   assert.strictEqual((await req('GET', `/api/clips/${d.id}`)).status, 404);
   assert.strictEqual((await req('GET', `/api/clips/${d.id}`, { token: 'tokB' })).status, 404);
   assert.strictEqual((await req('PATCH', `/api/clips/${d.id}`, { token: 'tokB', body: { title: 'x' } })).status, 404);
@@ -44,6 +46,7 @@ test('drafts: validation, visibility rules, patch edit state', async () => {
   assert.match(page.text, new RegExp(`"draftCandidate":"${d.id}"`));
   assert.ok(!page.text.includes('glint:id'));
   assert.strictEqual((await req('GET', `/api/thumb/${d.id}.jpg`)).status, 404, 'draft thumb needs a signature');
+  // owner sees it with edit state
   r = await req('GET', `/api/clips/${d.id}`, { token: 'tokA' });
   assert.strictEqual(r.status, 200);
   assert.deepStrictEqual(r.json.trim, { start: 0.5, end: 3.5 });
@@ -51,6 +54,7 @@ test('drafts: validation, visibility rules, patch edit state', async () => {
   assert.strictEqual(r.json.status, 'ready');
   assert.strictEqual((await req('GET', r.json.thumbnail.replace('https://ikelene.net/glint', ''))).status, 200, 'signed draft thumb works');
   assert.ok((await req('GET', '/api/me/clips', { token: 'tokA' })).json.clips.some(c => c.id === d.id && c.visibility === 'draft'));
+  // patch edit state
   r = await req('PATCH', `/api/clips/${d.id}`, { token: 'tokA', body: { trim: { start: 1, end: 2 }, audioTracks: [{ index: 1, enabled: false, volume: 0.5, label: 'renamed' }] } });
   assert.strictEqual(r.status, 200, r.text);
   assert.deepStrictEqual(r.json.trim, { start: 1, end: 2 });
@@ -59,6 +63,7 @@ test('drafts: validation, visibility rules, patch edit state', async () => {
   assert.strictEqual(r.json.error, 'invalid_trim');
   r = await req('PATCH', `/api/clips/${d.id}`, { token: 'tokA', body: { visibility: 'public' } });
   assert.strictEqual(r.json.error, 'use_publish');
+  // trim on a published clip is refused
   const p = await create('tokA', 7, { visibility: 'public' });
   r = await req('PATCH', `/api/clips/${p.id}`, { token: 'tokA', body: { trim: { start: 0, end: 1 } } });
   assert.strictEqual(r.json.error, 'not_a_draft');
@@ -68,6 +73,7 @@ test('drafts: validation, visibility rules, patch edit state', async () => {
   await req('DELETE', `/api/clips/${d.id}`, { token: 'tokA' });
 });
 
+// ------------------------------------------------------------------ proxies + publish (need ffmpeg)
 test('edit: proxies built with ffmpeg (muted video, one m4a per track, filmstrip)', { skip: !FF && 'no ffmpeg' }, async () => {
   const sample = makeSample(T.tmp, 'multi.mp4');
   const d = await create('tokA', 7, { visibility: 'draft' }, sample);
@@ -93,6 +99,7 @@ test('edit: proxies built with ffmpeg (muted video, one m4a per track, filmstrip
   assert.ok(!pv.streams.some(s => s.codec_type === 'audio'), 'proxy video is muted');
   assert.strictEqual(ffprobeJson(path.join(dir, 'a1.m4a')).streams[0].codec_type, 'audio');
   assert.ok(fs.existsSync(path.join(dir, 'strip.jpg')));
+  // deleting the draft drops the proxy cache
   await req('DELETE', `/api/clips/${d.id}`, { token: 'tokA' });
   assert.ok(!fs.existsSync(dir));
 });
@@ -119,7 +126,9 @@ test('publish: trim + mix renders, uploads, swaps media, deletes the draft media
   const info = ffprobeJson(up);
   assert.strictEqual(info.streams.filter(s => s.codec_type === 'audio').length, 1, 'one mixed audio track');
   assert.ok(!fs.existsSync(path.join(T.cfg.dataDir, 'drafts', d.id)));
+  // anonymous viewers can see it now (unlisted)
   assert.strictEqual((await req('GET', `/api/clips/${d.id}`)).status, 200);
+  // a stale HEAD of the OLD (deleted) media must not take the swapped clip down
   stale.last_checked = 0;
   const still = await T.made.clips.fresh(stale);
   assert.ok(still, 'fresh() re-reads the row after a swap');
@@ -146,14 +155,16 @@ test('publish: failures leave a draft with status failed (+ retry works)', { ski
   assert.deepStrictEqual([r.json.status, r.json.error], ['failed', 'token_rejected']);
   fake.revoked.delete('tokA');
 
+  // the draft's file vanishes from Nookara before a (fresh) render: source_missing
   const d2 = await create('tokA', 7, { visibility: 'draft', trim: { start: 0, end: 1 } }, sample);
   fake.files.delete(d2.name);
-  T.made.clips.getRow(d2.id);
-  T.db.prepare('UPDATE clips SET last_checked=? WHERE id=?').run(Date.now() + 1e9, d2.id);
+  T.made.clips.getRow(d2.id); // keep row
+  T.db.prepare('UPDATE clips SET last_checked=? WHERE id=?').run(Date.now() + 1e9, d2.id); // skip the HEAD so the job hits the download
   await req('POST', `/api/clips/${d2.id}/publish`, { token: 'tokA', body: {} });
   r = await until(async () => { const x = await req('GET', `/api/clips/${d2.id}`, { token: 'tokA' }); return x.json && x.json.status !== 'rendering' ? x : null; });
   assert.deepStrictEqual([r.json.status, r.json.error], ['failed', 'source_missing']);
 
+  // retry the first one: succeeds
   await req('POST', `/api/clips/${d.id}/publish`, { token: 'tokA', body: { visibility: 'public' } });
   r = await waitDone();
   assert.deepStrictEqual([r.json.status, r.json.visibility], ['ready', 'public']);
@@ -171,6 +182,7 @@ test('publish: single-track untrimmed draft goes live without a re-render', { sk
   assert.ok(!fake.deletes.includes(d.mediaId));
 });
 
+// ------------------------------------------------------------------ likes + comments
 test('likes: idempotent, counted, per-user, drafts private', async () => {
   const c = await create('tokB', 8, { visibility: 'public', title: 'Likeable' });
   assert.strictEqual((await req('PUT', `/api/clips/${c.id}/like`)).status, 401);
@@ -188,6 +200,7 @@ test('likes: idempotent, counted, per-user, drafts private', async () => {
   const d = await create('tokB', 8, { visibility: 'draft' });
   assert.strictEqual((await req('PUT', `/api/clips/${d.id}/like`, { token: 'tokA' })).status, 404);
   assert.strictEqual((await req('PUT', '/api/clips/AAAAAAAAAA/like', { token: 'tokA' })).status, 404);
+  // like rate limit (30/min)
   T.made.limits.like.reset();
   let last;
   for (let i = 0; i < 31; i++) last = await req(i % 2 ? 'DELETE' : 'PUT', `/api/clips/${c.id}/like`, { token: 'tokC' });
@@ -208,11 +221,13 @@ test('comments: validation, order, paging, delete rights, rate limit, purge with
   let r = await req('GET', `/api/clips/${c.id}/comments`);
   assert.deepStrictEqual(r.json.comments.map(x => x.body), ['second', 'first <b>bold</b>\n\nline']);
   assert.strictEqual((await req('GET', `/api/clips/${c.id}`)).json.comments, 2);
+  // delete rights: author yes, clip owner yes, others no
   assert.strictEqual((await req('DELETE', `/api/comments/${a.json.id}`, { token: 'tokC' })).status, 403);
   assert.strictEqual((await req('DELETE', `/api/comments/${b.json.id}`, { token: 'tokB' })).status, 200, 'clip owner');
   assert.strictEqual((await req('DELETE', `/api/comments/${a.json.id}`, { token: 'tokA' })).status, 200, 'author');
   assert.strictEqual((await req('DELETE', `/api/comments/${a.json.id}`, { token: 'tokA' })).status, 404);
   assert.strictEqual((await req('GET', `/api/clips/${c.id}`)).json.comments, 0);
+  // paging (20 per page) + rate limit (10 / 10 min / user)
   for (let i = 0; i < 25; i++) {
     T.made.limits.comment.reset();
     await req('POST', `/api/clips/${c.id}/comments`, { token: 'tokA', body: { body: `c${i}` } });
@@ -227,15 +242,18 @@ test('comments: validation, order, paging, delete rights, rate limit, purge with
   let last;
   for (let i = 0; i < 11; i++) last = await req('POST', `/api/clips/${c.id}/comments`, { token: 'tokC', body: { body: `spam ${i}` } });
   assert.strictEqual(last.status, 429);
+  // drafts: comments owner-only
   const d = await create('tokB', 8, { visibility: 'draft' });
   assert.strictEqual((await req('GET', `/api/clips/${d.id}/comments`)).status, 404);
   assert.strictEqual((await req('GET', `/api/clips/${d.id}/comments`, { token: 'tokB' })).status, 200);
+  // deleting the clip deletes its comments + likes
   await req('PUT', `/api/clips/${c.id}/like`, { token: 'tokA' });
   await req('DELETE', `/api/clips/${c.id}`, { token: 'tokB' });
   assert.strictEqual(T.db.prepare('SELECT COUNT(*) n FROM comments WHERE clip_id=?').get(c.id).n, 0);
   assert.strictEqual(T.db.prepare('SELECT COUNT(*) n FROM likes WHERE clip_id=?').get(c.id).n, 0);
 });
 
+// ------------------------------------------------------------------ search + meta
 test('search: title / game / uploader, exact matches ranked first, user + game filters', async () => {
   fake.profiles.carol = { id: 9, username: 'carol', bio: '' };
   const a = await create('tokC', 9, { visibility: 'public', title: 'carol the great', game: 'Terraria' });
@@ -251,6 +269,7 @@ test('search: title / game / uploader, exact matches ranked first, user + game f
   assert.deepStrictEqual(r.json.clips.map(x => x.id), [c.id]);
   r = await req('GET', '/api/clips?q=nothing-like-this');
   assert.strictEqual(r.json.clips.length, 0);
+  // viewer expansion carries uploader + game stats
   r = await req('GET', `/api/clips/${c.id}?expand=1`);
   assert.strictEqual(r.json.gameStats.clips, 2);
   assert.ok(r.json.uploaderStats.clips >= 2);
@@ -270,6 +289,7 @@ test('clip page: glint:* Ember meta + embed player', async () => {
   assert.match(e.text, /"embed-boot"/);
 });
 
+// ------------------------------------------------------------------ v1.1.1: desktop-rendered replace + render failure handling
 test('replace: swaps in a desktop render, deletes the old draft media, clears draft state', async () => {
   const d = await create('tokA', 7, { visibility: 'draft', trim: { start: 1, end: 3 }, audioTracks: tracks2 });
   const fresh = fake.addMedia(7, 'rendered_' + d.id + '.mp4');
@@ -281,7 +301,7 @@ test('replace: swaps in a desktop render, deletes the old draft media, clears dr
   assert.strictEqual((await req('POST', `/api/clips/${d.id}/replace`, { token: 'tokA', body: rb(d.url) })).json.error, 'same_media');
   assert.strictEqual((await req('POST', `/api/clips/${d.id}/replace`, { token: 'tokA', body: rb(fresh.url, { visibility: 'draft' }) })).json.error, 'invalid_visibility');
   assert.strictEqual((await req('POST', `/api/clips/${d.id}/replace`, { token: 'tokA', body: rb(fresh.url, { width: 0 }) })).json.error, 'invalid_dimensions');
-  T.db.prepare("UPDATE clips SET job_status='failed', job_error='interrupted' WHERE id=?").run(d.id);
+  T.db.prepare("UPDATE clips SET job_status='failed', job_error='interrupted' WHERE id=?").run(d.id); // works on failed publishes too
   const r = await req('POST', `/api/clips/${d.id}/replace`, { token: 'tokA', body: rb(fresh.url) });
   assert.strictEqual(r.status, 200, r.text);
   assert.strictEqual(r.json.oldMediaDeleted, true);
@@ -291,12 +311,14 @@ test('replace: swaps in a desktop render, deletes the old draft media, clears dr
   assert.ok(fake.deletes.includes(d.mediaId));
   assert.strictEqual((await req('GET', `/api/clips/${d.id}`)).status, 200, 'anonymous can see it now');
   assert.strictEqual((await req('POST', `/api/clips/${d.id}/replace`, { token: 'tokA', body: rb(fresh.url) })).json.error, 'not_a_draft');
+  // old media delete failing is reported, not fatal
   const d2 = await create('tokA', 7, { visibility: 'draft' });
   const f2 = fake.addMedia(7, 'rendered2.mp4');
   fake.deleteFails = true;
   const r2 = await req('POST', `/api/clips/${d2.id}/replace`, { token: 'tokA', body: rb(f2.url, { visibility: 'public' }) });
   fake.deleteFails = false;
   assert.deepStrictEqual([r2.status, r2.json.oldMediaDeleted, r2.json.clip.visibility], [200, false, 'public']);
+  // media already used by another clip
   const d3 = await create('tokA', 7, { visibility: 'draft' });
   assert.strictEqual((await req('POST', `/api/clips/${d3.id}/replace`, { token: 'tokA', body: rb(f2.url) })).json.error, 'media_in_use');
 });
@@ -316,6 +338,7 @@ test('publish: ffmpeg killed mid-render (e.g. OOM) -> failed render_failed, serv
   assert.strictEqual((await req('GET', '/api/games')).status, 200, 'still serving');
 });
 
+// heavy: GLINT_HEAVY=1 node --test test/  (1080p60, 60 s, 3 tracks; measures the render's peak RSS)
 test('publish: 1080p60 60 s 3-track render stays within memory', { skip: (!FF || !process.env.GLINT_HEAVY) && 'set GLINT_HEAVY=1', timeout: 15 * 60_000 }, async () => {
   const { execFileSync } = require('child_process');
   const out = path.join(T.tmp, 'heavy.mp4');
@@ -340,6 +363,7 @@ test('publish: 1080p60 60 s 3-track render stays within memory', { skip: (!FF ||
   assert.ok(nodePeak < 400 * 1048576, `node rss ${nodePeak}`);
 });
 
+// ------------------------------------------------------------------ v1.1.4 app tracks + queue position
 test('app audio tracks: kind app with {exe,name} + small png icon, validated and kept', async () => {
   for (const k of ['createIp', 'createUser']) T.made.limits[k].reset();
   const { url } = fake.addMedia(7, 'apptrk.mp4');
@@ -360,6 +384,7 @@ test('app audio tracks: kind app with {exe,name} + small png icon, validated and
   assert.deepStrictEqual(c.audioTracks[1].app, { exe: 'Spotify.exe', name: 'Spotify' });
   assert.match(c.audioTracks[1].icon, /^data:image\/png;base64,/);
   assert.strictEqual(c.audioTracks[0].icon, undefined, 'icons only on app tracks');
+  // PATCH only changes enabled/volume; app info + icon survive
   r = await req('PATCH', `/api/clips/${id}`, { token: 'tokA', body: { audioTracks: [{ index: 1, enabled: false, volume: 0.4 }] } });
   assert.deepStrictEqual([r.json.audioTracks[1].kind, r.json.audioTracks[1].app.name, !!r.json.audioTracks[1].icon, r.json.audioTracks[1].enabled], ['app', 'Spotify', true, false]);
   await req('DELETE', `/api/clips/${id}`, { token: 'tokA' });
@@ -375,10 +400,11 @@ test('publish: queued jobs report their queue position', { skip: !FF && 'no ffmp
   const rb = await req('GET', `/api/clips/${b.id}`, { token: 'tokA' });
   assert.strictEqual(rb.json.status, 'rendering');
   assert.strictEqual(rb.json.progress.phase, 'queued');
-  assert.ok(rb.json.progress.position >= 2, JSON.stringify(rb.json.progress));
+  assert.ok(rb.json.progress.position >= 2, JSON.stringify(rb.json.progress)); // a's job (and maybe leftovers from earlier tests) ahead
   await until(async () => (await req('GET', `/api/clips/${b.id}`, { token: 'tokA' })).json.status !== 'rendering');
 });
 
+// ------------------------------------------------------------------ v1.1.8 crop
 test('crop: validation on POST, PATCH round-trip (+ null clears), /edit + /me/clips carry it', async () => {
   for (const k of ['createIp', 'createUser', 'write']) T.made.limits[k].reset();
   const { url } = fake.addMedia(7, 'crop1.mp4');
@@ -401,6 +427,7 @@ test('crop: validation on POST, PATCH round-trip (+ null clears), /edit + /me/cl
   await req('PATCH', `/api/clips/${id}`, { token: 'tokA', body: { crop: { x: 2, y: 2, w: 64, h: 64 } } });
   r = await req('PATCH', `/api/clips/${id}`, { token: 'tokA', body: { crop: null } });
   assert.strictEqual(r.json.crop, null, 'null clears');
+  // published clips refuse crop edits
   const p = await create('tokA', 7, { visibility: 'public' });
   assert.strictEqual((await req('PATCH', `/api/clips/${p.id}`, { token: 'tokA', body: { crop: { x: 0, y: 0, w: 64, h: 64 } } })).json.error, 'not_a_draft');
 });
@@ -435,6 +462,7 @@ test('crop: publish renders the cropped frame', { skip: !FF && 'no ffmpeg' }, as
   assert.deepStrictEqual([v.width, v.height], [320, 180]);
 });
 
+// ------------------------------------------------------------------ liked clips
 test('me/likes: newest like first, public + unlisted only, drafts/deleted/gone dropped, paging', async () => {
   for (const k of ['createIp', 'createUser', 'like', 'write']) T.made.limits[k].reset();
   assert.strictEqual((await req('GET', '/api/me/likes')).status, 401);
@@ -445,12 +473,14 @@ test('me/likes: newest like first, public + unlisted only, drafts/deleted/gone d
   let r = await req('GET', '/api/me/likes', { token: 'tokC' });
   assert.deepStrictEqual(r.json.clips.map(x => x.id), [c.id, b.id, a.id]);
   assert.ok(r.json.clips.every(x => x.liked === true && x.likedAt));
+  // unlike, delete and media-gone all drop out
   await req('DELETE', `/api/clips/${c.id}/like`, { token: 'tokC' });
   await req('DELETE', `/api/clips/${a.id}`, { token: 'tokB' });
   fake.files.delete(b.name); await T.made.clips.fresh(T.made.clips.getRow(b.id));
   r = await req('GET', '/api/me/likes', { token: 'tokC' });
   assert.deepStrictEqual(r.json.clips, []);
   assert.strictEqual(r.json.nextCursor, null);
+  // paging (24 per page)
   for (let i = 0; i < 26; i++) {
     for (const k of ['createIp', 'createUser', 'like']) T.made.limits[k].reset();
     const x = await create('tokB', 8, { visibility: 'public', title: 'p' + i });

@@ -1,3 +1,5 @@
+// Draft proxies + publish renders. ONE ffmpeg job at a time (3-core box), FIFO queue.
+// The publisher's Nookara token only lives inside the publish job's closure and is dropped when the job ends.
 const fs = require('fs');
 const path = require('path');
 const media = require('./media');
@@ -8,8 +10,8 @@ const PROXY_FILE = /^(video\.mp4|a[0-7]\.m4a|strip\.jpg)$/;
 function createJobs({ cfg, db, velora, clips, signer, log = console }) {
   const draftsDir = path.join(cfg.dataDir, 'drafts');
   const workDir = path.join(cfg.dataDir, 'work');
-  const proxies = new Map();
-  const renders = new Map();
+  const proxies = new Map(); // id -> { status: 'queued'|'building'|'failed', pct, error }
+  const renders = new Map(); // id -> { phase, pct }
   const queue = [];
   let running = false;
   let lastRenderPeakKb = 0;
@@ -34,6 +36,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     try { return JSON.parse(fs.readFileSync(path.join(dirOf(id), 'meta.json'), 'utf8')); } catch { return null; }
   }
 
+  // local copy of the draft's Nookara file (kept for the publish render)
   async function ensureSource(row) {
     const dir = dirOf(row.id);
     fs.mkdirSync(dir, { recursive: true });
@@ -50,6 +53,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     return KINDS.find(k => k !== 'other' && k !== 'app' && t.includes(k)) || (t.includes('microphone') ? 'mic' : 'other');
   }
 
+  // stored tracks merged with what's really in the file
   function mergedTracks(row, audio) {
     const cur = clips.tracksOf(row) || [];
     return audio.map(a => {
@@ -63,6 +67,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     if (meta && meta.mediaId === row.media_id) return { status: 'ready', meta };
     const p = proxies.get(row.id);
     if (p) return p;
+    // nothing yet: queue a build
     const st = { status: 'queued', pct: 0 };
     proxies.set(row.id, st);
     enqueue(`proxy ${row.id}`, async () => {
@@ -89,6 +94,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
 
   const fileUrl = (id, f) => `${cfg.publicBase}/api/proxy/${id}/${f}?${signer.query(`proxy/${id}/${f}`, cfg.signTtlSec)}`;
 
+  // GET /clips/:id/edit payload
   function editPayload(row, { retry = false } = {}) {
     if (row.visibility !== 'draft') throw new BadInput('not_a_draft', 409);
     db.prepare('UPDATE clips SET last_edit=? WHERE id=?').run(Date.now(), row.id);
@@ -125,13 +131,14 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     const r = renders.get(id);
     if (!r) return null;
     const out = { phase: r.phase, pct: Math.round(r.pct * 100) };
-    if (r.phase === 'queued') {
+    if (r.phase === 'queued') { // one job at a time: position 1 = next up
       const i = queue.findIndex(j => j.name === `render ${id}`);
       if (i >= 0) out.position = i + 1 + (running ? 1 : 0);
     }
     return out;
   }
 
+  // POST /clips/:id/publish
   function publish(user, token, ip, row, body) {
     if (row.visibility !== 'draft') throw new BadInput('not_a_draft', 409);
     if (row.job_status === 'rendering') throw new BadInput('rendering', 409);
@@ -145,7 +152,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     }
     db.prepare("UPDATE clips SET job_status='rendering', job_error=NULL, job_updated=? WHERE id=? AND job_status!='rendering'").run(Date.now(), row.id);
     renders.set(row.id, { phase: 'queued', pct: 0 });
-    let tok = token;
+    let tok = token; // dropped (set null) the moment the job finishes
     enqueue(`render ${row.id}`, () => renderJob(row.id, user, () => tok, ip, { visibility, title }))
       .catch(e => log.error?.('[glint] render job crashed', e))
       .finally(() => { tok = null; renders.delete(row.id); });
@@ -175,6 +182,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
       const on = tracks.filter(t => t.enabled && t.volume > 0);
       const now = () => Date.now();
 
+      // already publishable as-is: one (or no) audio track at 100 %, nothing trimmed -> just flip visibility
       const crop = clips.cropOf(row);
       if (!trimmed && !crop && info.audio.length <= 1 && (info.audio.length === 0 || (on.length === 1 && Math.abs(on[0].volume - 1) < 0.001))) {
         db.prepare(`UPDATE clips SET visibility=@v, title=COALESCE(@t, title), trim_start=NULL, trim_end=NULL, audio_tracks=NULL, crop=NULL,
@@ -209,10 +217,11 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
       st.phase = 'finishing'; st.pct = 1;
       let newMedia = null;
       try { newMedia = (await velora.mediaList(token, ip, { fresh: true })).find(u => u && velora.sameMedia(u.url, url)); }
-      catch (e) {  }
+      catch (e) { /* handled below */ }
       if (!newMedia) return fail('upload_failed');
 
       const oldMediaId = row.media_id;
+      // swap first, delete the old draft media second: the sweep/HEAD only ever acts on the URL it checked
       db.prepare(`UPDATE clips SET video_url=@url, media_id=@mid, visibility=@v, title=COALESCE(@t, title), duration=@d, width=@w, height=@h,
         trim_start=NULL, trim_end=NULL, audio_tracks=NULL, crop=NULL, has_thumb=CASE WHEN @thumb THEN 1 ELSE has_thumb END,
         status='ok', last_checked=@now, job_status='ready', job_error=NULL, job_updated=@now WHERE id=@id`)
@@ -228,6 +237,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     }
   }
 
+  // drop proxy caches for clips that are gone / published / untouched for 7 days
   function sweepDrafts() {
     let removed = 0;
     let dirs = [];
@@ -242,6 +252,7 @@ function createJobs({ cfg, db, velora, clips, signer, log = console }) {
     return removed;
   }
 
+  // POST /clips/:id/replace: the desktop rendered the final mp4 itself and uploaded it to Nookara; swap it in.
   async function replace(user, token, ip, row, body) {
     const { BadInput: BI, cleanText } = require('./clips');
     if (row.visibility !== 'draft') throw new BI('not_a_draft', 409);

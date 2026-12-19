@@ -1,11 +1,11 @@
 # Glint — shared contract (desktop app ↔ backend ↔ web)
 
-Glint = Medal-style game clipper, an official Nookara app. Backend + web live at
-`https://clips.nookara.cc/` (old `ikelene.net/glint/` pages redirect there; its `/glint/api/` and `/glint/download/` keep answering for installed apps). Repo layout: `server/` (Node API), `web/` (static viewer), `desktop/` (Electron, Windows).
+Glint = Medal-style game clipper. Unofficial: Nookara's servers are NOT changed. Backend + web live at
+`https://clips.nookara.cc/` (LXC 229, old `ikelene.net/glint/` pages redirect there; its `/glint/api/` and `/glint/download/` keep answering for installed apps). Repo layout: `server/` (Node API), `web/` (static viewer), `desktop/` (Electron, Windows).
 
 ## Accounts
-- Signs in as the registered Nookara app **Glint** since 1.1.12 (`app_7c41e9b02fd86a35c1e7`: View Profile + Upload Media, Nookara's [Apps docs](https://nookara.cc/docs/nookara-apps)); everything says `Origin: https://clips.nookara.cc`. Before that: ext-code sign-in, project name **"Glint"**, permissions **4113** (PROFILE_READ 1 | STORAGE_READ 16 | MEDIA_UPLOAD 4096) since desktop 1.1.3 - STORAGE_READ lets the app show `GET /storage/info/usage` (account space). Older tokens (4097) keep working; the app falls back to `/account/me` storage_used/storage_limit and never forces a re-login.
-  Desktop: open `https://nookara.cc/login?code=<code>` (the Glint app, id in `desktop/lib/velora.js`; sign-in contract in Nookara's [Apps docs](https://nookara.cc/docs/nookara-apps)) in the system browser with `redirect_uri` on a throwaway `http://127.0.0.1:<port>/` page, which sends the grant back; `POST /auth/ext-code/exchange` swaps it for the token.
+- Signs in as the registered Nookara app **Glint** since 1.1.12 (`app_7c41e9b02fd86a35c1e7`: View Profile + Upload Media, VELORA `docs/APPS.md`); everything says `Origin: https://clips.nookara.cc`. Before that: ext-code sign-in, project name **"Glint"**, permissions **4113** (PROFILE_READ 1 | STORAGE_READ 16 | MEDIA_UPLOAD 4096) since desktop 1.1.3 - STORAGE_READ lets the app show `GET /storage/info/usage` (account space). Older tokens (4097) keep working; the app falls back to `/account/me` storage_used/storage_limit and never forces a re-login.
+  Desktop: open `https://nookara.cc/login?code=<code>` (the Glint app, id in `desktop/lib/velora.js`; sign-in contract in VELORA `docs/APPS.md`) in the system browser with `redirect_uri` on a throwaway `http://127.0.0.1:<port>/` page, which sends the grant back; `POST /auth/ext-code/exchange` swaps it for the token.
   Web: same flow in a popup (the grant arrives by postMessage), token in localStorage `glint_token`.
 - Every Glint API call that needs a user sends `Authorization: Bearer <velora token>`. The backend validates against Nookara
   (`/auth/validate` or `/account/me`, cached ~5 min) and never stores the token.
@@ -50,15 +50,15 @@ Clip ids: 10-char random base62. Thumbnails stored by the backend (`/api/thumb/<
   user:{id, username, avatar, color, profileUrl}}`; `/me/clips` and PATCH responses also carry `mediaId` (+ `trim`, `audioTracks` on drafts). Every clip has `status` (`ready|rendering|failed`, see v1.1).
 - `GET /clips` -> `{clips, nextCursor}` (24 per page, pass `cursor` back). `DELETE` -> `{ok, mediaDeleted}`; if Nookara refuses
   the media delete the clip is kept and you get 502 `media_delete_failed`. `POST /clips/:id/view` -> `{views, counted}`.
-- Installer files: put `latest.json` + `Glint-Setup-<version>.exe` in the backend's download folder (`DOWNLOAD_DIR`)
-  (the web server serves that folder statically; `/download` without a slash is the web download page).
+- Installer files: put `latest.json` + `Glint-Setup-<version>.exe` in **`/var/www/html/glint/download/`** on LXC 229
+  (Apache serves that folder statically; `/download` without a slash is the web download page).
 
 ## Web routes (served by the backend so share links get OpenGraph/Twitter video meta)
 `/` browse · `/c/<id>` clip viewer · `/u/<username>` profile · `/download` app download page.
 
 ## Desktop updates
 `https://clips.nookara.cc/download/latest.json` = `{version, url, sha256, size, notes}`; installer at
-`/download/Glint-Setup-<version>.exe`. Releases are published by the Nookara team.
+`/download/Glint-Setup-<version>.exe`. Release script lives in `desktop/release.sh`.
 
 ## Look
 Nookara site style: dark, account accent colour (`/account/me` profile.color → `--accent`), **no border-radius anywhere**,
@@ -82,7 +82,7 @@ Nookara site style: dark, account accent colour (`/account/me` profile.color →
 - `POST /clips` extra optional fields: `trim:{start,end}`, `audioTracks:[{index,kind,label,enabled,volume}]` (max 8).
 - `PATCH /clips/:id` on a draft also accepts `trim` and `audioTracks` (enabled/volume) — saves edit state only.
 - `GET /clips/:id/edit` (owner) → `{clip, trim, audioTracks, proxy:{video, tracks:[{index, url}]}}`. The backend builds
-  proxies on first request with ffmpeg (`<data dir>/drafts/<id>/`): a video-only low-bitrate MP4 (~720p, keyframe
+  proxies on first request with ffmpeg on 229 (`/var/lib/glint/drafts/<id>/`): a video-only low-bitrate MP4 (~720p, keyframe
   every 1 s for fast seeking on phones) + one small AAC/M4A per audio track. The web editor plays the muted video with the
   track audio elements kept in sync, so toggling/volume is instant. Proxies deleted after publish/delete or 7 days unused.
 - `POST /clips/:id/publish {visibility:'public'|'unlisted', title?}` (owner) → **202** `{status:'rendering'}`. The backend

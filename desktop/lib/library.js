@@ -1,3 +1,6 @@
+// The local clip library: userData/library.json + thumbnails in userData/thumbs/. The video files themselves stay where
+// they were saved (Videos\Glint\<Game>\...). Trims are NON-destructive: only {in, out} is stored here; the original
+// file is never touched, so untrimming is always possible. Upload state per clip mirrors the Glint backend.
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -11,12 +14,14 @@ const stamp = (d = new Date()) => {
   const p = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
 };
+// where a new clip goes: <dir>\<Game>\<Game> 2026-10-28 17-40-12.mp4 (never overwrites)
 function clipPath(dir, gameName, date = new Date()) {
   const g = safeName(gameName);
   let f = path.join(dir, g, `${g} ${stamp(date)}.mp4`);
   for (let i = 2; fs.existsSync(f) && i < 100; i++) f = path.join(dir, g, `${g} ${stamp(date)} (${i}).mp4`);
   return f;
 }
+// a trim worth keeping: inside the clip, at least 0.5 s long; the whole clip = null
 function cleanTrim(trim, duration) {
   if (!trim || typeof trim !== 'object') return null;
   const d = Number(duration) || 0;
@@ -41,11 +46,12 @@ class Library {
   }
   flush() {
     clearTimeout(this.saveTimer);
-    try { fs.writeFileSync(this.file + '.tmp', JSON.stringify({ v: 1, clips: this.clips }, null, 1)); fs.renameSync(this.file + '.tmp', this.file); } catch {  }
+    try { fs.writeFileSync(this.file + '.tmp', JSON.stringify({ v: 1, clips: this.clips }, null, 1)); fs.renameSync(this.file + '.tmp', this.file); } catch { /* fine */ }
   }
   thumbPath(id) { return path.join(this.thumbs, `${id}.jpg`); }
   stripPath(id) { return path.join(this.thumbs, `${id}-strip.jpg`); }
   get(id) { return this.clips.find(c => c.id === id) || null; }
+  // newest first, with a "missing" flag when the file was moved / deleted outside Glint
   list() {
     return this.clips.slice().sort((a, b) => b.createdAt - a.createdAt).map(c => ({ ...c, audioTracks: normalizeTracks(c.audioTracks), missing: !fs.existsSync(c.file), hasThumb: fs.existsSync(this.thumbPath(c.id)) }));
   }
@@ -55,7 +61,7 @@ class Library {
       game: { key: c.game?.key || 'desktop', name: c.game?.name || 'Desktop', icon: c.game?.icon || '' },
       title: c.title || `${c.game?.name || 'Desktop'} clip`, trim: cleanTrim(c.trim, c.duration), upload: null,
       audioTracks: normalizeTracks(c.audioTracks), session: c.session || null, crop: null,
-      windowRect: c.windowRect || null,
+      windowRect: c.windowRect || null, // the game window inside a whole-monitor recording (the editor's "Game window" crop preset)
     };
     this.clips.push(clip);
     this.save();
@@ -67,6 +73,7 @@ class Library {
     if ('trim' in patch) c.trim = cleanTrim(patch.trim, c.duration);
     if ('crop' in patch) c.crop = cleanCrop(patch.crop, c.width, c.height);
     if (Array.isArray(patch.audioTracks)) {
+      // only enabled / volume change - which tracks exist is fixed by the file
       const now = normalizeTracks(c.audioTracks), byIdx = new Map(patch.audioTracks.map(t => [t && t.index, t]));
       c.audioTracks = normalizeTracks(now.map(t => (byIdx.has(t.index) ? { ...t, enabled: byIdx.get(t.index).enabled !== false, volume: byIdx.get(t.index).volume } : t)));
     }
@@ -81,7 +88,8 @@ class Library {
     if (!c) return false;
     if (deleteFile) {
       await fsp.rm(c.file, { force: true }).catch(() => {});
-      try { const d = path.dirname(c.file); if (!(await fsp.readdir(d)).length) await fsp.rmdir(d); } catch {  }
+      // tidy the game folder when it's now empty
+      try { const d = path.dirname(c.file); if (!(await fsp.readdir(d)).length) await fsp.rmdir(d); } catch { /* fine */ }
     }
     await fsp.rm(this.thumbPath(id), { force: true }).catch(() => {});
     await fsp.rm(this.stripPath(id), { force: true }).catch(() => {});
@@ -89,6 +97,10 @@ class Library {
     this.save();
     return true;
   }
+  /**
+   * Line the local upload state up with the backend's GET /me/clips (the owner's live clips). A clip whose upload is
+   * no longer there (deleted on Nookara / its media file gone) goes back to "not uploaded". Pure on the data -> changed count.
+   */
   reconcile(remote) {
     const byId = new Map((remote || []).filter(r => r && r.id).map(r => [String(r.id), r]));
     let changed = 0;
@@ -108,6 +120,7 @@ class Library {
   }
 }
 
+// the backend / web editor speak {start, end} (CONTRACT.md v1.1); the library keeps {in, out}
 const contractTrim = (trim, duration) => { const t = cleanTrim(trim, duration); return t ? { start: t.in, end: t.out } : null; };
 
 module.exports = { Library, clipPath, cleanTrim, contractTrim, safeName, stamp };

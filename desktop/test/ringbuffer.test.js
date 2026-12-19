@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const rb = require('../lib/ringbuffer');
 
 const LIST = 'seg_000000.ts,0.000000,1.021333\nseg_000001.ts,1.021333,2.021333\nseg_000002.ts,2.021333,3.021333\n\nseg_000003.ts,3.021333,4.021333\n';
+// 1 s segments; segment i closes at wall 10000 + end * 1000
 const segs = n => Array.from({ length: n }, (_, i) => ({ file: `seg_${String(i).padStart(6, '0')}.ts`, index: i, start: i, end: i + 1, wallEnd: 10000 + (i + 1) * 1000 }));
 
 test('parseList', () => {
@@ -12,7 +13,7 @@ test('parseList', () => {
 });
 
 test('pickClip covers exactly the wanted window with a soft trim', () => {
-  const p = rb.pickClip(segs(60), 40500, 10);
+  const p = rb.pickClip(segs(60), 40500, 10); // press half-way through segment 30 (closes at 41000)
   assert.equal(p.segments[p.segments.length - 1].index, 30);
   assert.equal(p.trimOut, p.total - 0.5);
   assert.equal(Math.round((p.trimOut - p.trimIn) * 1000) / 1000, 10);
@@ -42,10 +43,10 @@ test('pickClip stops at a timeline gap (ffmpeg restarted)', () => {
 });
 
 test('filesToPrune keeps the newest keepSec', () => {
-  const s = segs(40).slice(10);
+  const s = segs(40).slice(10); // list.csv only has 10..39
   const files = ['list.csv', ...Array.from({ length: 40 }, (_, i) => `seg_${String(i).padStart(6, '0')}.ts`), 'clip-1.txt'];
   const del = rb.filesToPrune(files, s, 12);
-  assert.equal(del.length, 28);
+  assert.equal(del.length, 28); // 0..27 go, 28..39 stay
   assert.ok(del.includes('seg_000000.ts') && del.includes('seg_000027.ts') && !del.includes('seg_000028.ts'));
   assert.ok(!del.includes('list.csv'));
 });
@@ -57,6 +58,6 @@ test('A/V skew: video t0 from segment close times, shift pulls early audio back'
   assert.equal(rb.audioShift(10113, 10000, 0), -0.113);
   assert.equal(rb.audioShift(10113, 10000, 50), -0.063);
   assert.equal(rb.audioShift(null, 10000, 20), 0.02);
-  assert.equal(rb.audioShift(20000, 10000, 0), 0);
+  assert.equal(rb.audioShift(20000, 10000, 0), 0); // nonsense skew is ignored
   assert.ok(rb.encoderDelayMs('h264_nvenc', 60) > rb.encoderDelayMs('libx264', 60));
 });

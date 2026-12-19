@@ -44,6 +44,7 @@ function createApp({ cfg, db, velora, log = console }) {
   app.disable('x-powered-by');
   app.set('etag', false);
 
+  // Apache strips /glint/; also accept the prefix so the app works when hit directly (tests, local runs)
   app.use((req, res, next) => {
     if (req.url === cfg.basePath) return res.redirect(301, cfg.basePath + '/');
     if (req.url.startsWith(cfg.basePath + '/')) req.url = req.url.slice(cfg.basePath.length) || '/';
@@ -67,6 +68,7 @@ function createApp({ cfg, db, velora, log = console }) {
     return res.status(500).json({ error: 'server_error' });
   }
 
+  // ---------------------------------------------------------------- API
   const api = express.Router();
   api.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -99,6 +101,7 @@ function createApp({ cfg, db, velora, log = console }) {
   const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { fail(res, e); } };
   const userLimit = (lim, req, res) => { const r = lim.hit('u' + req.user.id); if (!r.ok) { limited(res, r); return false; } return true; };
 
+  // a clip the caller may see (drafts: owner only) or a 404
   async function visible(req) {
     const row = await clips.getVisible(req.params.id, req.user);
     if (!row) throw new BadInput('not_found', 404);
@@ -152,6 +155,7 @@ function createApp({ cfg, db, velora, log = console }) {
     if (!userLimit(limits.publish, req, res)) return;
     const row = clips.ownRow(req.user, req.params.id);
     if (!(await clips.fresh(row))) throw new BadInput('not_found', 404);
+    // the job uploads with this token, so it needs Nookara's MEDIA_UPLOAD scope (old web sign-ins only had profile read)
     if (req.user.scopes && !(req.user.scopes & 4096)) throw new BadInput('reauth_upload', 403);
     res.status(202).json(jobs.publish(req.user, req.token, req.ip_, clips.getRow(row.id), req.body));
   }));
@@ -175,12 +179,13 @@ function createApp({ cfg, db, velora, log = console }) {
 
   api.post('/clips/:id/view', wrap(async (req, res) => {
     const r = limits.viewIp.hit(req.ip_); if (!r.ok) return limited(res, r);
-    const row = await clips.getVisible(req.params.id, null);
+    const row = await clips.getVisible(req.params.id, null); // drafts never count views
     if (!row) return res.status(404).json({ error: 'not_found' });
     if (!seenViews.first(`${req.ip_}|${row.id}`)) return res.json({ views: row.views, counted: false });
     res.json({ views: clips.view(row.id) ?? row.views, counted: true });
   }));
 
+  // likes
   for (const [method, on] of [['put', true], ['delete', false]]) {
     api[method]('/clips/:id/like', auth(), wrap(async (req, res) => {
       if (!userLimit(limits.like, req, res)) return;
@@ -189,6 +194,7 @@ function createApp({ cfg, db, velora, log = console }) {
     }));
   }
 
+  // comments
   api.get('/clips/:id/comments', auth(true), wrap(async (req, res) => {
     const row = await visible(req);
     res.json(clips.listComments(row, typeof req.query.cursor === 'string' ? req.query.cursor : ''));
@@ -263,6 +269,7 @@ function createApp({ cfg, db, velora, log = console }) {
   api.use((req, res) => res.status(404).json({ error: 'not_found' }));
   app.use('/api', api);
 
+  // ---------------------------------------------------------------- static web assets
   app.use('/static', express.static(cfg.webDir, {
     index: false, fallthrough: true,
     setHeaders: res => {
@@ -270,9 +277,12 @@ function createApp({ cfg, db, velora, log = console }) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
     },
   }));
+  // web/static (brand icons, app logos) at /glint/assets/
   app.use('/assets', express.static(path.join(cfg.webDir, 'static'), { index: false, fallthrough: true, setHeaders: res => res.setHeader('Cache-Control', 'public, max-age=86400') }));
+  // download dir fallback (Apache normally serves /glint/download/* itself)
   app.use('/download', express.static(cfg.downloadDir, { index: false, redirect: false, fallthrough: true, setHeaders: res => res.setHeader('Cache-Control', 'no-cache') }));
 
+  // brand icon (the desktop agent drops web/static/glint-icon.svg + glint-icon-512.png; built-in mark until then)
   const iconFile = f => { const p = path.join(cfg.webDir, 'static', f); return fs.existsSync(p) ? p : null; };
   const sendIcon = (req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=86400');
@@ -289,6 +299,7 @@ function createApp({ cfg, db, velora, log = console }) {
     res.type('image/png').sendFile(p);
   });
 
+  // ---------------------------------------------------------------- pages
   const latestRelease = () => {
     try {
       const j = JSON.parse(fs.readFileSync(path.join(cfg.downloadDir, 'latest.json'), 'utf8'));
@@ -307,6 +318,7 @@ function createApp({ cfg, db, velora, log = console }) {
   app.get('/c/:id', async (req, res) => {
     try {
       const row = await clips.getVisible(req.params.id, null);
+      // drafts (and unknown ids) render the same 404; a signed-in owner's browser then asks the API for its draft
       if (!row) return html.notFound(res, 'clip', { draftCandidate: /^[0-9A-Za-z]{10}$/.test(req.params.id) ? req.params.id : null });
       const clip = clipJson(row, null, { expand: true });
       html.send(res, 200, { page: 'clip', clip, title: `${clip.title} - Glint`, boot: { page: 'clip', clip }, noindex: clip.visibility !== 'public' });

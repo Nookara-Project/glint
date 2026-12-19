@@ -22,7 +22,7 @@ test('switching straight to another game ends the first session and starts a new
   const ended = s.gameChanged({ key: 'b', name: 'B' }, 10);
   assert.deepEqual(ended.clips, ['x']);
   assert.equal(s.cur.key, 'b');
-  assert.equal(s.gameChanged({ key: 'b', name: 'B' }, 20), null);
+  assert.equal(s.gameChanged({ key: 'b', name: 'B' }, 20), null); // same game: nothing ends
 });
 
 test('auto-upload triggers', () => {
@@ -44,18 +44,30 @@ test('settings migration 1.0 -> 1.1: old defaults move, choices stay', () => {
   assert.equal(m.hotkey, 'Alt+C');
   assert.equal(m.sound, 'shutter');
   assert.equal(m.overlayCorner, 'top-left');
-  assert.equal(m.mic, false, 'the mic stays off until the popup gets a yes');
+  assert.equal(m.mic, true, 'never answered: the mic is on by default (1.4)');
   assert.equal(m.micAsked, false);
   assert.equal(m.clipLength, 60);
-  assert.equal(m.settingsVersion, 4);
-  assert.deepEqual(m.audioApps, { discord: false, fluxer: false, ember: false }, 'voice apps are off until the popup gets a yes');
+  assert.equal(m.settingsVersion, 5);
+  assert.deepEqual(m.audioApps, { discord: true, fluxer: true, ember: true, spotify: true }, 'never answered: voice apps and Spotify on');
   assert.equal(m.voiceAsked, false);
+  // 1.3 answers stay: no to both
+  const no = clean(migrate({ settingsVersion: 4, mic: false, micAsked: true, audioApps: { discord: false, fluxer: false, ember: false }, voiceAsked: true }));
+  assert.equal(no.mic, false);
+  assert.deepEqual(no.audioApps, { discord: false, fluxer: false, ember: false, spotify: true }, 'Spotify is new, so it gets the new default');
+  // 1.2 user who answered the mic but never saw the voice popup
+  const half = clean(migrate({ settingsVersion: 4, mic: false, micAsked: true, audioApps: { discord: false, fluxer: false, ember: false }, voiceAsked: false }));
+  assert.equal(half.mic, false);
+  assert.deepEqual(half.audioApps, { discord: true, fluxer: true, ember: true, spotify: true });
+  // already on 5: a Spotify you turned off stays off
+  assert.equal(clean(migrate({ settingsVersion: 5, audioApps: { spotify: false } })).audioApps.spotify, false);
   const kept = clean(migrate({ hotkey: 'Ctrl+Shift+K', sound: 'coin', overlayCorner: 'bottom-right' }));
   assert.deepEqual([kept.hotkey, kept.sound, kept.overlayCorner], ['Ctrl+Shift+K', 'coin', 'bottom-right']);
+  // already migrated: a deliberate Alt+F10 stays
   assert.equal(clean(migrate({ settingsVersion: 2, hotkey: 'Alt+F10' })).hotkey, 'Alt+F10');
   const fresh = clean(migrate({}));
+  assert.deepEqual([fresh.mic, fresh.audioApps], [true, { discord: true, fluxer: true, ember: true, spotify: true }]);
   assert.deepEqual([fresh.hotkey, fresh.sound, fresh.overlayCorner, fresh.autoUpload, fresh.autoUploadVisibility, fresh.openOnGameClose], ['Alt+C', 'shutter', 'top-left', 'off', 'draft', true]);
-  assert.equal(clean({ sound: 'custom' }).sound, 'shutter');
+  assert.equal(clean({ sound: 'custom' }).sound, 'shutter'); // custom without a file
   assert.equal(clean({ sound: 'custom', customSound: 'custom.ogg' }).sound, 'custom');
   assert.equal(clean({ autoUpload: 'sometimes' }).autoUpload, 'off');
 });

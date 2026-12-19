@@ -1,3 +1,5 @@
+// End-to-end tests of the Glint API against a fake Nookara (no real accounts / uploads needed).
+//   node --test test/
 const test = require('node:test');
 const { before, after } = test;
 const assert = require('node:assert');
@@ -14,14 +16,15 @@ const PUB = 'https://nookara.cc';
 const JPEG = 'data:image/jpeg;base64,' + Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xd9]).toString('base64');
 const PNG = 'data:image/png;base64,' + Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16)]).toString('base64');
 
+// ---------------------------------------------------------------- fake Nookara
 const fake = { origins: new Set(),
   users: {
     tokA: { id: 7, username: 'alice', rank: 'pro', pfp_url: `${PUB}/uploads/pfp/a.png`, color: '#cb865d', scopes: 4097 },
     tokB: { id: 8, username: 'bob', rank: 'free', pfp_url: null, color: null, scopes: 4097 },
     tokTos: 'tos',
   },
-  media: { 7: [], 8: [] },
-  files: new Set(),
+  media: { 7: [], 8: [] },        // user id -> uploads
+  files: new Set(),               // filenames that exist on disk
   deleteFails: false,
   deletes: [],
   profiles: {
@@ -77,6 +80,7 @@ const fakeServer = http.createServer((req, res) => {
   send(404, { error: 'not_found' });
 });
 
+// ---------------------------------------------------------------- app under test
 let base, appServer, clipsApi, db, tmp;
 const quiet = { info() {}, warn() {}, error() {} };
 
@@ -112,6 +116,7 @@ async function req(method, p, { token, body, ip, raw } = {}) {
 }
 const clipBody = (videoUrl, extra = {}) => ({ videoUrl, title: 'Big play', game: 'Minecraft', durationSec: 12.5, width: 1920, height: 1080, visibility: 'public', thumbnail: JPEG, ...extra });
 
+// ---------------------------------------------------------------- tests
 test('auth: missing / invalid / tos tokens', async () => {
   assert.strictEqual((await req('POST', '/api/clips', { body: {} })).status, 401);
   assert.strictEqual((await req('POST', '/api/clips', { token: 'nope', body: {} })).status, 401);
@@ -139,8 +144,10 @@ test('create: validation + ownership via /media/list', async () => {
   assert.strictEqual(r.json.error, 'invalid_visibility');
   r = await req('POST', '/api/clips', { token: 'tokA', body: clipBody(url, { width: 1.5 }) });
   assert.strictEqual(r.json.error, 'invalid_dimensions');
+  // bob's file is not in alice's uploads
   r = await req('POST', '/api/clips', { token: 'tokA', body: clipBody(`${PUB}/uploads/videos/bbb.mp4`) });
   assert.deepStrictEqual([r.status, r.json.error], [400, 'media_not_found']);
+  // a big thumbnail
   const big = 'data:image/jpeg;base64,' + Buffer.alloc(310 * 1024, 0xff).toString('base64');
   r = await req('POST', '/api/clips', { token: 'tokA', body: clipBody(url, { thumbnail: big }) });
   assert.strictEqual(r.status, 413);
@@ -255,7 +262,7 @@ test('deletion detection: HEAD 404 drops the clip everywhere', async () => {
   const url = addMedia(7, 102, 'ccc.mp4');
   const id = (await req('POST', '/api/clips', { token: 'tokA', body: clipBody(url, { title: 'Doomed' }) })).json.id;
   assert.strictEqual((await req('GET', `/api/clips/${id}`)).status, 200);
-  fake.files.delete('ccc.mp4');
+  fake.files.delete('ccc.mp4'); // deleted from storage behind our back
   assert.strictEqual((await req('GET', `/api/clips/${id}`)).status, 404);
   assert.strictEqual((await req('GET', `/c/${id}`)).status, 404);
   assert.ok(!(await req('GET', '/api/clips')).json.clips.some(c => c.id === id));
@@ -266,16 +273,16 @@ test('deletion detection: reconcile on /me/clips + revive', async () => {
   const url = addMedia(7, 103, 'ddd.mp4');
   const id = (await req('POST', '/api/clips', { token: 'tokA', body: clipBody(url, { title: 'Reconciled' }) })).json.id;
   const saved = fake.media[7].find(m => m.id === 103);
-  fake.media[7] = fake.media[7].filter(m => m.id !== 103);
+  fake.media[7] = fake.media[7].filter(m => m.id !== 103); // not listed: what an app token sees for an upload it didn't make
   let mine = (await req('GET', '/api/me/clips', { token: 'tokA' })).json.clips;
   assert.ok(mine.some(c => c.id === id), 'the file still answers, so the clip stays');
   assert.strictEqual((await req('GET', `/api/clips/${id}`)).status, 200);
-  fake.files.delete('ddd.mp4');
+  fake.files.delete('ddd.mp4'); // really deleted now
   mine = (await req('GET', '/api/me/clips', { token: 'tokA' })).json.clips;
   assert.ok(!mine.some(c => c.id === id));
   assert.strictEqual((await req('GET', `/api/clips/${id}`)).status, 404);
   fake.files.add('ddd.mp4');
-  fake.media[7].push(saved);
+  fake.media[7].push(saved); // e.g. a transient Nookara glitch: comes back
   mine = (await req('GET', '/api/me/clips', { token: 'tokA' })).json.clips;
   assert.ok(mine.some(c => c.id === id));
 });
@@ -306,6 +313,7 @@ test('delete: owner only, media=1 deletes velora media, failures keep the clip',
   assert.deepStrictEqual(r.json, { ok: true, mediaDeleted: true });
   assert.ok(fake.deletes.includes(105));
   assert.strictEqual((await req('GET', `/api/clips/${id}`)).status, 404);
+  // listing-only delete leaves the media alone
   r = await req('DELETE', `/api/clips/${clipA}`, { token: 'tokA' });
   assert.deepStrictEqual(r.json, { ok: true, mediaDeleted: false });
   assert.ok(!fake.deletes.includes(101));

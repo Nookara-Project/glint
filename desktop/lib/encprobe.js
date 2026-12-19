@@ -1,10 +1,21 @@
+// Which hardware encoder + capture chain actually works on THIS PC (selection logic pure + tested in
+// test/encprobe.test.js; the ffmpeg runs are injected). A synthetic test encode isn't enough: AMF on some AMD drivers
+// passes a lavfi test and then fails on real Desktop Duplication frames ("Error encoding a frame"), so every hardware
+// encoder is tried on ~1 s of the real capture, chain by chain (lib/ffargs.js CHAINS), and only counts if one passes.
+// The result is cached per GPU + driver + ffmpeg build, so startup stays fast.
 const { CHAINS } = require('./ffargs');
 
-const PROBE_VERSION = 2;
+const PROBE_VERSION = 2; // bump when chains / probe args change: re-probes everyone once
 const ORDER = ['h264_nvenc', 'h264_amf', 'h264_qsv'];
 
 const cacheKey = (gpu, ffStamp) => JSON.stringify([PROBE_VERSION, gpu?.vendor || 0, gpu?.device || 0, gpu?.driver || '', gpu?.name || '', ffStamp || '']);
 
+/**
+ * available: encoders ffmpeg has + that passed the quick synthetic test (always includes libx264)
+ * tryChain(encoder, chain) -> Promise<null (ok) | string (why it failed)>
+ * -> { list: [{ encoder, chain }] best first (libx264 last), failures: { encoder: { chain: reason } }, captureOk }
+ * captureOk false = even libx264 couldn't grab the screen (locked / no display): results aren't trustworthy, don't cache
+ */
 async function probeAll(available, tryChain) {
   const failures = {};
   const base = await tryChain('libx264', 'download');
@@ -24,6 +35,7 @@ async function probeAll(available, tryChain) {
   return { list, failures, captureOk: true };
 }
 
+// a log line per encoder: what was picked, or why each chain failed
 function describe(result, available) {
   const lines = [];
   for (const enc of [...ORDER, 'libx264']) {

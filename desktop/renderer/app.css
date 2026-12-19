@@ -1,3 +1,6 @@
+/* Glint - Nookara's look (nookara.cc / Ember / Hyperfocus): dark surfaces, thin borders, the account's accent
+   colour (--vl, set from your Nookara profile), the system UI font. Golden rules: NO border-radius anywhere, icons are
+   lucide SVGs only. */
 :root {
   --vl: #9d8ad1;
   --vl-dim: rgba(157, 138, 209, .14);
@@ -34,6 +37,7 @@ svg { display: block; }
 ::-webkit-scrollbar-thumb:hover { background: var(--b3); }
 ::selection { background: var(--vl-glow); }
 
+/* ── title bar ── */
 .titlebar { height: 38px; display: flex; align-items: center; background: var(--s1); border-bottom: 1px solid var(--b1); -webkit-app-region: drag; position: relative; z-index: 5; }
 .brand { display: flex; align-items: center; gap: 9px; padding: 0 14px; width: 220px; flex: none; }
 .brand img { width: 20px; height: 20px; }
@@ -54,6 +58,7 @@ svg { display: block; }
 .tb-update { height: 24px; margin-right: 8px; padding: 0 10px; display: flex; align-items: center; gap: 7px; background: var(--vl); color: var(--vl-ink); font-size: 12px; font-weight: 700; }
 .tb-update svg { width: 14px; height: 14px; }
 
+/* ── layout ── */
 .shell { display: flex; height: calc(100% - 38px); }
 .side { width: 220px; flex: none; background: var(--s1); border-right: 1px solid var(--b1); display: flex; flex-direction: column; }
 .nav { padding: 12px 8px; display: flex; flex-direction: column; gap: 2px; }
@@ -86,6 +91,7 @@ svg { display: block; }
 .vh .sub { color: var(--dim); font-size: 13px; }
 .vh .grow { flex: 1; }
 
+/* ── controls ── */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 34px; padding: 0 14px; background: var(--vl); border: 1px solid var(--vl); color: var(--vl-ink); font-weight: 700; white-space: nowrap; transition: filter .15s, background .15s, border-color .15s, color .15s; }
 .btn svg { width: 16px; height: 16px; flex: none; }
 .btn:hover:not(:disabled) { filter: brightness(1.1); }
@@ -126,6 +132,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; height: 14
 .chip:hover { color: var(--ink); border-color: var(--b3); }
 .chip.on { border-color: var(--vl); color: var(--ink); background: var(--vl-dim); }
 
+/* ── library ── */
 .group { margin-top: 26px; }
 .group-h { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; padding-bottom: 9px; border-bottom: 1px solid var(--b1); }
 .gicon { width: 26px; height: 26px; flex: none; background: var(--s3); border: 1px solid var(--b2); display: grid; place-items: center; color: var(--dim); overflow: hidden; }
@@ -156,6 +163,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; height: 14
 .empty h2 { margin: 0 0 8px; color: var(--ink); font-size: 18px; }
 .empty p { margin: 0 0 6px; }
 
+/* ── editor ── */
 .ed { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 22px; padding: 20px 26px 30px; }
 .ed-top { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; }
 .ed-top .title-in { flex: 1; font-size: 17px; font-weight: 700; height: 38px; background: transparent; border-color: transparent; padding: 0 8px; }
@@ -210,6 +218,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; height: 14
 .share .field { flex: 1; font-family: var(--mono); font-size: 12px; border-right: 0; color: var(--vl); }
 .muted { color: var(--mute); font-size: 12px; }
 
+/* ── settings / games ── */
 .sec { background: var(--s1); border: 1px solid var(--b1); margin-bottom: 18px; max-width: 900px; }
 .sec-h { display: flex; align-items: center; gap: 10px; padding: 13px 18px; border-bottom: 1px solid var(--b1); }
 .sec-h .si { width: 30px; height: 30px; display: grid; place-items: center; background: var(--vl-dim); color: var(--vl); flex: none; }
@@ -257,6 +266,7 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; height: 14
 .src { padding: 10px 12px; border: 1px solid var(--b1); background: var(--s2); font-size: 12px; color: var(--dim); }
 .src b { display: block; color: var(--ink); font-size: 13px; margin-bottom: 2px; }
 
+/* ── modal + snacks ── */
 .modal-wrap { position: fixed; inset: 0; background: rgba(5, 5, 7, .7); display: grid; place-items: center; z-index: 50; animation: fade .15s var(--ease); }
 .modal { width: min(520px, calc(100% - 40px)); max-height: calc(100% - 80px); display: flex; flex-direction: column; background: var(--s1); border: 1px solid var(--b2); box-shadow: 0 24px 60px rgba(0, 0, 0, .6); animation: pop .18s var(--ease); }
 .modal-h { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--b1); }

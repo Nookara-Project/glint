@@ -1,3 +1,4 @@
+// cdn.nookara.cc upload links: clips can be registered / matched / checked / downloaded through either host.
 const test = require('node:test');
 const { before, after } = test;
 const assert = require('node:assert');
@@ -15,19 +16,19 @@ const name = () => `cdn_${Math.random().toString(36).slice(2)}.mp4`;
 
 test('a clip posted with the CDN url matches an upload the API lists on the home host (and the other way round)', async () => {
   const a = name();
-  fake.addMedia(7, a);
+  fake.addMedia(7, a); // listed as https://nookara.cc/uploads/videos/<a>
   let r = await req('POST', '/api/clips', { token: 'tokA', body: body(`${CDN}/uploads/videos/${a}`) });
   assert.ok([200, 201].includes(r.status), r.text);
   assert.strictEqual((await req('GET', `/api/clips/${r.json.id}`, { token: 'tokA' })).json.videoUrl, `${CDN}/uploads/videos/${a}`);
 
   const b = name();
   const { id } = fake.addMedia(7, b);
-  fake.media[7].find(m => m.id === id).url = `${CDN}/uploads/videos/${b}`;
+  fake.media[7].find(m => m.id === id).url = `${CDN}/uploads/videos/${b}`; // Nookara now lists the CDN url
   r = await req('POST', '/api/clips', { token: 'tokA', body: body(`${PUB}/uploads/videos/${b}`) });
   assert.ok([200, 201].includes(r.status), r.text);
   assert.strictEqual((await req('GET', `/api/clips/${r.json.id}`, { token: 'tokA' })).json.videoUrl, `${PUB}/uploads/videos/${b}`);
 
-  const c = name();
+  const c = name(); // a CDN url for a file the caller doesn't own is still refused
   r = await req('POST', '/api/clips', { token: 'tokA', body: body(`${CDN}/uploads/videos/${c}`) });
   assert.strictEqual(r.json.error, 'media_not_found');
 });
@@ -59,13 +60,15 @@ test('headMedia / download: a CDN url is read from the CDN, a moved home-host fi
   const a = name();
   const f = path.join(T.tmp, a);
   fs.writeFileSync(f, 'hello cdn');
-  fake.files.set(a, f);
+  fake.files.set(a, f); // (the fake answers for the CDN fetch base too)
   assert.strictEqual(await velora.headMedia(`${CDN}/uploads/videos/${a}`), 'ok');
   assert.strictEqual(await velora.headMedia(`${CDN}/uploads/videos/${name()}`), 'gone');
   const dest = path.join(T.tmp, 'dl_' + a);
   assert.strictEqual(await velora.download(`${CDN}/uploads/videos/${a}`, dest), 9);
   assert.strictEqual(fs.readFileSync(dest, 'utf8'), 'hello cdn');
 
+  // the home host no longer has it and redirects to the CDN: follow it. The fake serves the same path on both, so make the home answer
+  // 302 only for the home-host request by pointing the CDN fetch base at a second server that has the file.
   const http = require('http');
   const cdn = http.createServer((q, s) => { s.writeHead(q.url === `/uploads/videos/${a}` ? 200 : 404, { 'Content-Length': 9 }); s.end(q.method === 'HEAD' ? undefined : 'hello cdn'); });
   await new Promise(r => cdn.listen(0, '127.0.0.1', r));
@@ -76,6 +79,7 @@ test('headMedia / download: a CDN url is read from the CDN, a moved home-host fi
     assert.strictEqual(await velora.headMedia(`${PUB}/uploads/videos/${a}`), 'ok');
     const dest2 = path.join(T.tmp, 'dl2_' + a);
     assert.strictEqual(await velora.download(`${PUB}/uploads/videos/${a}`, dest2), 9);
+    // a redirect anywhere else (another host, another file) is not followed
     fake.redirects.set(a, `https://evil.example/uploads/videos/${a}`);
     assert.strictEqual(await velora.headMedia(`${PUB}/uploads/videos/${a}`), 'unknown');
     fake.redirects.set(a, `${CDN}/uploads/videos/other.mp4`);

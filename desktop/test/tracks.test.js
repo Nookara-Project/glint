@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const t = require('../lib/tracks');
 
-const S = { audioGame: true, mic: true, micDevice: 'default', micVolume: 80, sysVolume: 120, audioApps: { discord: true, fluxer: false, ember: true }, audioDesktop: false };
+const S = { audioGame: true, mic: true, micDevice: 'default', micVolume: 80, sysVolume: 120, audioApps: { discord: true, fluxer: false, ember: true, spotify: false }, audioDesktop: false };
 
 test('planTracks: contract order, game process loopback with system fallback, voice apps, gains', () => {
   const p = t.planTracks(S, 4242);
@@ -15,8 +15,8 @@ test('planTracks: contract order, game process loopback with system fallback, vo
 });
 
 test('planTracks: no game (always record) -> the desktop mix; nothing on -> still one track', () => {
-  assert.deepEqual(t.planTracks({ ...S, mic: false, audioApps: { discord: false, fluxer: false, ember: false } }, 0).map(x => x.arg), ['desktop:sys@1.20']);
-  assert.deepEqual(t.planTracks({ audioGame: false, mic: false, audioApps: { discord: false, fluxer: false, ember: false } }, 99).map(x => x.kind), ['desktop']);
+  assert.deepEqual(t.planTracks({ ...S, mic: false, audioApps: { discord: false, fluxer: false, ember: false, spotify: false } }, 0).map(x => x.arg), ['desktop:sys@1.20']);
+  assert.deepEqual(t.planTracks({ audioGame: false, mic: false, audioApps: { discord: false, fluxer: false, ember: false, spotify: false } }, 99).map(x => x.kind), ['desktop']);
 });
 
 test('applyStatus: a game track that fell back to the system mix is relabelled and the desktop track becomes a duplicate', () => {
@@ -30,13 +30,13 @@ test('applyStatus: a game track that fell back to the system mix is relabelled a
 test('clipTracks: app tracks only when the app ran during the clip window; dead devices dropped', () => {
   const tracks = [{ kind: 'game', state: 'process' }, { kind: 'mic', state: 'none' }, { kind: 'discord', state: 'waiting' }, { kind: 'ember', state: 'app' }, { kind: 'fluxer', state: 'waiting' }, { kind: 'desktop', state: 'system', dup: true }];
   const ev = [
-    { index: 2, on: true, t: 1500 },
-    { index: 3, on: false, t: 500 },
-    { index: 4, on: true, t: 100 }, { index: 4, on: false, t: 200 },
+    { index: 2, on: true, t: 1500 },   // discord started mid-clip
+    { index: 3, on: false, t: 500 },   // ember closed before the clip
+    { index: 4, on: true, t: 100 }, { index: 4, on: false, t: 200 }, // fluxer ran briefly long before
   ];
   assert.deepEqual(t.clipTracks(tracks, ev, 1000, 2000), [0, 2]);
-  assert.deepEqual(t.clipTracks(tracks, [], 1000, 2000), [0, 3]);
-  assert.deepEqual(t.clipTracks(tracks, [{ index: 3, on: false, t: 1700 }], 1000, 2000), [0, 3]);
+  assert.deepEqual(t.clipTracks(tracks, [], 1000, 2000), [0, 3]); // ember running the whole time
+  assert.deepEqual(t.clipTracks(tracks, [{ index: 3, on: false, t: 1700 }], 1000, 2000), [0, 3]); // closed during the clip: kept
 });
 
 test('clipAudioTracks + normalizeTracks', () => {
@@ -57,8 +57,9 @@ test('custom app sources: own "app" track per enabled exe, before the desktop mi
   const many = Array.from({ length: 8 }, (_, i) => ({ id: `a${i}`, name: `A${i}`, exe: `a${i}.exe`, enabled: true }));
   const capped = t.planTracks({ ...S, audioDesktop: true, audioCustomApps: many }, 9);
   assert.equal(capped.length, 8);
-  assert.equal(capped[7].kind, 'desktop');
+  assert.equal(capped[7].kind, 'desktop'); // the desktop mix keeps its place
   assert.equal(t.planTracks({ ...S, audioCustomApps: [{ id: 'x', exe: 'bad@name.exe', enabled: true }] }, 9).some(x => x.kind === 'app'), false);
+  // app tracks behave like the voice apps in a clip, and keep their app info
   const st = t.applyStatus(p, { tracks: p.map((x, i) => ({ state: i === 4 ? 'app' : i === 5 ? 'waiting' : 'device' })) });
   const keep = t.clipTracks(st, [], 1000, 2000);
   assert.ok(keep.includes(4) && !keep.includes(5));
@@ -81,9 +82,17 @@ test('voice tracks: anything but the game, or a game that fell back to the whole
   assert.equal(t.isVoice({ kind: 'game', label: 'System audio' }), true);
   for (const kind of ['mic', 'discord', 'fluxer', 'ember', 'desktop', 'app']) assert.equal(t.isVoice({ kind, label: 'x' }), true, kind);
 });
-const CLIP = [{ index: 0, kind: 'game', label: 'Game', enabled: true, volume: 1 }, { index: 1, kind: 'mic', label: 'Microphone', enabled: true, volume: 1 }, { index: 2, kind: 'discord', label: 'Discord', enabled: true, volume: 0.5 }];
-test('uploadPlan: the review decides, and a voice track left off is removed', () => {
-  const p = t.uploadPlan(CLIP, { states: { 0: true, 1: false, 2: true } });
+test('Spotify: built in and on unless turned off, an app track, and a Spotify you added yourself wins', () => {
+  const on = t.planTracks({ ...S, audioApps: { ...S.audioApps, spotify: true } }, 9);
+  const sp = on.find(x => x.label === 'Spotify');
+  assert.deepEqual([sp.kind, sp.arg, sp.app.exe, sp.appId], ['app', 'app:app=spotify.exe@1.00', 'spotify.exe', undefined]);
+  assert.ok(t.planTracks({ ...S, audioApps: { discord: true } }, 9).some(x => x.label === 'Spotify'), 'missing key = on');
+  const mine = t.planTracks({ ...S, audioApps: { ...S.audioApps, spotify: true }, audioCustomApps: [{ id: 'sp', name: 'Spotify', exe: 'Spotify.exe', enabled: false }] }, 9);
+  assert.equal(mine.some(x => x.kind === 'app'), false, 'your own (switched off) Spotify entry decides');
+});
+const CLIP = [{ index: 0, kind: 'game', label: 'Game', enabled: true, volume: 1 }, { index: 1, kind: 'mic', label: 'Microphone', enabled: false, volume: 1 }, { index: 2, kind: 'discord', label: 'Discord', enabled: true, volume: 0.5 }];
+test('uploadPlan: exactly the tracks that are on in the timeline', () => {
+  const p = t.uploadPlan(CLIP);
   assert.deepEqual(p.removed, [1]);
   assert.deepEqual(p.kept, [0, 2]);
   assert.deepEqual(p.keptTracks.map(x => [x.index, x.kind, x.volume]), [[0, 'game', 1], [1, 'discord', 0.5]], 'renumbered for a file with only those');
@@ -96,14 +105,13 @@ test('uploadPlan: auto-upload keeps game audio only', () => {
   assert.deepEqual(t.mixPlan(p.tracks), { map: '0:a:0', copyable: true });
 });
 test('uploadPlan: a clip of only voices can end up with no audio', () => {
-  const p = t.uploadPlan([CLIP[1]], { stripVoice: true });
+  const p = t.uploadPlan([{ ...CLIP[1], enabled: true }], { stripVoice: true });
   assert.deepEqual(p.kept, []);
   assert.deepEqual(t.mixPlan(p.tracks), { none: true });
 });
-test('uploadPlan: a game track switched off stays in the file, only voices come out', () => {
-  const p = t.uploadPlan(CLIP, { states: { 0: false, 1: false, 2: false } });
-  assert.deepEqual(p.kept, [0]);
-  assert.equal(p.keptTracks[0].enabled, false);
+test('uploadPlan: a game track switched off comes out too', () => {
+  const p = t.uploadPlan(CLIP.map(x => (x.index === 0 ? { ...x, enabled: false } : x)));
+  assert.deepEqual(p.kept, [2]);
 });
 test('keptView renumbers', () => {
   assert.deepEqual(t.keptView(CLIP, [0, 2]).map(x => [x.index, x.kind]), [[0, 'game'], [1, 'discord']]);

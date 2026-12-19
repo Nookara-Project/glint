@@ -1,3 +1,4 @@
+// clips.nookara.cc: the app on the host's root (basePath ''), and the sign-in the page gets
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');

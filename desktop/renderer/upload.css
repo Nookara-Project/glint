@@ -1,3 +1,5 @@
+/* Glint 1.1.1: the fullscreen upload view, the share dialog, the background dock, app icons. Square corners only;
+   motion collapses under prefers-reduced-motion (motion.css). */
 .uv { position: fixed; inset: 38px 0 0 0; z-index: 40; background: rgba(8, 8, 10, .86); backdrop-filter: blur(6px); display: grid; place-items: center; padding: 34px; animation: fade .2s var(--ease); }
 .uv.out { animation: fadeOut .2s ease-in forwards; }
 .uv-in { position: relative; width: min(1180px, 100%); max-height: 100%; display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); gap: 30px; align-items: center; }
@@ -38,6 +40,7 @@
 .uv-act .btn { flex: 1; height: 40px; }
 .uv-err { margin: 0; color: var(--red-ink); font-size: 13px; }
 
+/* share dialog */
 .sd { display: flex; flex-direction: column; gap: 16px; }
 .sd .up-done { font-size: 17px; }
 .sd .up-done svg { width: 26px; height: 26px; }
@@ -56,6 +59,7 @@
 .sd .slide:nth-child(5) { animation-delay: .2s; }
 .sd .slide:nth-child(6) { animation-delay: .24s; }
 
+/* background dock */
 .dock { position: fixed; left: 232px; bottom: 16px; z-index: 30; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
 .dock-i { pointer-events: auto; width: 260px; padding: 9px 11px 10px; background: var(--s2); border: 1px solid var(--b2); border-left: 3px solid var(--vl); box-shadow: 0 14px 34px rgba(0, 0, 0, .45); text-align: left; animation: dockIn .24s var(--ease) both; transition: border-color .15s, transform .15s var(--ease); }
 .dock-i:hover { border-color: var(--b3); border-left-color: var(--vl); transform: translateY(-2px); }
@@ -67,10 +71,12 @@
 .up.mini .up-ico, .up.mini .up-ico svg { width: 14px; height: 14px; }
 .up.mini .up-bar { height: 3px; }
 
+/* app icons (Discord / Fluxer / Ember logos, the game's own icon) */
 .app-ico { width: 100%; height: 100%; object-fit: cover; display: block; }
 .trk-i.img { background: transparent; padding: 0; overflow: hidden; }
 .app-ico.inline { display: inline-block; width: 18px; height: 18px; vertical-align: -4px; margin-right: 8px; }
 
+/* compression presets, size estimate, account space (1.1.3) */
 .preset .seg.pr { display: flex; flex-wrap: wrap; width: 100%; }
 .preset .seg.pr button { flex: 1 1 auto; padding: 0 9px; }
 .pr-note { margin: 7px 0 0; font-size: 12px; }
@@ -93,6 +99,7 @@
 .set.stacked { flex-direction: column; align-items: stretch; gap: 10px; }
 .set.stacked .sc { width: 100%; display: block; }
 
+/* custom app audio sources (1.1.4) */
 .apps-box { border-bottom: 1px solid var(--b1); }
 .apps-h { padding: 14px 18px 8px; }
 .apps-h b { display: block; font-weight: 600; }
@@ -105,6 +112,7 @@
 .app-ico-fb svg { width: 15px; height: 15px; }
 .trk-i .app-ico-fb, .uv-tracks .app-ico-fb { margin: 0; width: 100%; height: 100%; }
 
+/* crop tool (1.1.8) */
 .crop-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .crop-shade { position: absolute; inset: 0; background: rgba(6, 6, 8, .62); transition: clip-path .12s ease-out; }
 .crop-layer.editing .crop-shade { transition: none; }
@@ -136,9 +144,7 @@
 @media (max-width: 1100px) { .uv-in { grid-template-columns: 1fr; } .uv-media { max-height: 42vh; } }
 @media (prefers-reduced-motion: reduce) { .up.rendering .up-bar i { animation: none; } .uv { backdrop-filter: none; } }
 
-.review-trk { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--b1); }
-.review-n { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.review-n span { font-size: 12px; color: var(--mute); }
+/* the voice indicator */
 .voice-pill { margin-left: 8px; -webkit-app-region: no-drag; }
 .voice-pill svg { width: 13px; height: 13px; flex: none; }
 .voice-pill .btn { height: 18px; }

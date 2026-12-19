@@ -59,6 +59,7 @@
     video.src = opts.src;
     root.appendChild(video);
 
+    // overlay layers
     var spinner = el('div', 'gp-spinner', { 'aria-hidden': 'true' });
     var big = el('button', 'gp-big', { type: 'button', 'aria-label': 'Play' });
     var bigSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -79,6 +80,7 @@
     }
     var live = el('div', 'gp-sr', { 'aria-live': 'polite' });
 
+    // control bar
     var bar = el('div', 'gp-bar');
     var scrub = null, prog, buf, knob, tip, tipImg, tipTime;
     if (opts.scrub !== false) {
@@ -133,7 +135,8 @@
     [spinner, flash, tapL, tapR, big, end, bar, live].forEach(function (n) { root.appendChild(n); });
     container.appendChild(root);
 
-    var tracks = [];
+    // ---------------------------------------------------------- synced external audio (draft editor)
+    var tracks = []; // { index, audio, gain }
     var actx = null;
     function ensureCtx() {
       if (!tracks.length) return;
@@ -166,7 +169,7 @@
         if (a.readyState < 1) return;
         var d = a.currentTime - vt;
         if (force || Math.abs(d) > 0.25) { try { a.currentTime = vt; } catch (e) {} a.playbackRate = video.playbackRate; }
-        else if (Math.abs(d) > 0.04) a.playbackRate = video.playbackRate * (d > 0 ? 0.97 : 1.03);
+        else if (Math.abs(d) > 0.04) a.playbackRate = video.playbackRate * (d > 0 ? 0.97 : 1.03); // nudge, no audible jump
         else a.playbackRate = video.playbackRate;
         if (!video.paused && !waiting && a.paused) a.play().catch(function () {});
         if ((video.paused || waiting) && !a.paused) a.pause();
@@ -175,7 +178,8 @@
     var waiting = false;
     var syncTimer = tracks.length ? setInterval(function () { if (!video.paused) syncAll(false); }, 250) : null;
 
-    var range = null;
+    // ---------------------------------------------------------- state + controls
+    var range = null; // editor: { start, end } playback window
     function rStart() { return range ? range.start : 0; }
     function rEnd() { return range ? range.end : (video.duration || 0); }
     function play() {
@@ -238,9 +242,11 @@
       for (var i = 0; i < b.length; i++) if (b.start(i) <= video.currentTime + 0.5) endB = Math.max(endB, b.end(i));
       buf.style.width = (endB / d) * 100 + '%';
     }
+    // smooth progress while playing
     var raf = 0;
     function tick() { updateTime(); if (!video.paused) raf = requestAnimationFrame(tick); }
 
+    // flash bubble (seek / volume / speed feedback)
     var flashT = 0;
     function showFlash(icon, text) {
       flash.innerHTML = '';
@@ -251,6 +257,7 @@
       if (text) live.textContent = text;
     }
 
+    // auto-hide
     var hideT = 0;
     function poke() {
       root.classList.add('gp-active');
@@ -262,6 +269,7 @@
     }
     function hideNow() { if (!video.paused) { clearTimeout(hideT); root.classList.remove('gp-active'); } }
 
+    // ---------------------------------------------------------- events
     video.addEventListener('play', function () { end.classList.remove('show'); setPlayIcon(); poke(); cancelAnimationFrame(raf); raf = requestAnimationFrame(tick); if (tracks.length) syncAll(true); emit('play'); });
     video.addEventListener('pause', function () { setPlayIcon(); root.classList.add('gp-active'); if (tracks.length) syncAll(false); emit('pause'); });
     video.addEventListener('playing', function () { waiting = false; root.classList.remove('gp-loading'); if (tracks.length) syncAll(true); emit('playing'); });
@@ -308,6 +316,7 @@
       if (opts.onCopy) opts.onCopy();
     });
 
+    // volume
     var savedVol = parseFloat(load('glint_volume'));
     if (!opts.muted && isFinite(savedVol)) video.volume = Math.max(0, Math.min(1, savedVol));
     if (!opts.muted && load('glint_muted') === '1') video.muted = true;
@@ -318,6 +327,7 @@
     volRange.addEventListener('click', function (e) { e.stopPropagation(); });
     setVolIcon();
 
+    // speed menu
     speedBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       speedWrap.classList.toggle('open');
@@ -328,6 +338,7 @@
     });
     setRate(1); flash.classList.remove('show'); live.textContent = '';
 
+    // pip + fullscreen
     if (pipBtn) pipBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       if (document.pictureInPictureElement) document.exitPictureInPicture().catch(function () {});
@@ -338,7 +349,7 @@
       if (isFs()) { (document.exitFullscreen || document.webkitExitFullscreen).call(document); return; }
       var req = root.requestFullscreen || root.webkitRequestFullscreen;
       if (req) { var p = req.call(root); if (p && p.catch) p.catch(function () { if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); }); }
-      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); // iPhone Safari
     }
     fsBtn.addEventListener('click', function (e) { e.stopPropagation(); toggleFs(); });
     function onFs() {
@@ -349,6 +360,7 @@
     document.addEventListener('fullscreenchange', onFs);
     document.addEventListener('webkitfullscreenchange', onFs);
 
+    // scrubbing
     var dragging = false;
     function pctAt(clientX) { var r = scrub.getBoundingClientRect(); return Math.max(0, Math.min(1, (clientX - r.left) / r.width)); }
     function showTip(p) {
@@ -387,6 +399,7 @@
       });
     }
 
+    // pointer on the video surface: mouse click = toggle; touch tap = show/hide controls, double-tap sides = +/- 5 s
     var lastTap = 0, tapTimer = 0, tapCount = 0, tapSide = 0;
     root.addEventListener('pointermove', function (e) { if (e.pointerType === 'mouse') poke(); });
     root.addEventListener('pointerleave', function (e) { if (e.pointerType === 'mouse') hideNow(); });
@@ -416,6 +429,7 @@
     });
     root.addEventListener('dblclick', function (e) { if (e.target === video) { e.preventDefault(); toggleFs(); } });
 
+    // keyboard (focused player, or opts.globalKeys)
     function onKey(e) {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       var t = e.target;
@@ -468,6 +482,7 @@
   }
   window.GlintPlayer = GlintPlayer;
 
+  // /embed/<id>
   var eb = document.getElementById('embed-boot');
   if (eb) {
     try {

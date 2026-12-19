@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { probeAll, describe, cacheKey } = require('../lib/encprobe');
 const f = require('../lib/ffargs');
 
+// a fake PC: which (encoder, chain) pairs work on real capture frames
 const pc = ok => async (enc, chain) => (ok.includes(`${enc}/${chain}`) ? null : `${enc}/${chain}: Error encoding a frame`);
 
 test('AMD whose direct D3D11 path fails on capture frames: falls back to the next chain that works', async () => {
@@ -47,7 +48,7 @@ test('chain -> capture filter + probe args', () => {
   assert.equal(f.captureFilter('h264_amf', native, 'hwmap'), 'hwmap=derive_device=amf,format=amf');
   assert.equal(f.captureFilter('h264_amf', native, 'download'), 'hwdownload,format=bgra,format=nv12');
   assert.equal(f.captureFilter('h264_qsv', native, 'download'), 'hwdownload,format=bgra,format=nv12');
-  assert.equal(f.captureFilter('libx264', native, 'direct'), 'hwdownload,format=bgra,format=yuv420p');
+  assert.equal(f.captureFilter('libx264', native, 'direct'), 'hwdownload,format=bgra,format=yuv420p'); // not a valid chain for x264
   assert.match(f.captureFilter('h264_amf', { scaled: true, width: 1280, height: 720 }, 'direct'), /scale=1280:720.*format=nv12$/);
   const c = f.captureArgs({ encoder: 'h264_amf', chain: 'download', monW: 1920, monH: 1080, resolution: 'native', fps: 60, audioTracks: 1 });
   assert.match(c.args[c.args.indexOf('-filter_complex') + 1], /^\[0:v\]hwdownload,format=bgra,format=nv12\[v\]$/);

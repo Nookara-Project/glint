@@ -1,13 +1,22 @@
+// Glint's mark: camera viewfinder corners (accent) around a white play triangle ("frame the moment, play it back").
+// Square corners, flat colours, transparent background. Drawn once as shapes in a 100x100 box, then written as SVG and
+// rasterised here (supersampled point-in-polygon, no image tools):
+//   build/icon.ico (16..256) + assets/icon.png (256) + assets/icon.svg + assets/tray.png / tray-rec.png (32)
+//   ../web/static/glint-512.png + ../web/static/glint-icon.svg (for the website; the web side wires them up)
+//   node scripts/make-icons.js
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
 const ACCENT = '#9f8bd1', WHITE = '#ededf0', REC = '#e24848';
+// four L-shaped corners, t thick, arm long, inside a square from o to 100-o
 const corners = (o, t, arm, fill) => {
   const e = 100 - o;
   return [[o, o, arm, t], [o, o, t, arm], [e - arm, o, arm, t], [e - t, o, t, arm], [o, e - t, arm, t], [o, e - arm, t, arm], [e - arm, e - t, arm, t], [e - t, e - arm, t, arm]].map(rect => ({ rect, fill }));
 };
+// shapes: rect {x,y,w,h} or poly {pts}, with colour + opacity
 const MARK = [...corners(12, 6, 26, ACCENT), { poly: [[41, 32], [71, 50], [41, 68]], fill: WHITE }];
+// tray + small icon sizes: chunkier so it reads at 16 px, and an accent play so it still shows on a light taskbar
 const TRAY = [...corners(4, 12, 32, ACCENT), { poly: [[34, 24], [78, 50], [34, 76]], fill: ACCENT }];
 const REC_DOT = { rect: [66, 66, 34, 34], fill: REC };
 
@@ -36,7 +45,7 @@ function raster(shapes, size) {
         const s = shapes[k];
         if (!inside(s, ux, uy)) continue;
         const [cr, cg, cb] = hex(s.fill), op = s.opacity ?? 1;
-        r += cr * op; g += cg * op; b += cb * op; a += op;
+        r += cr * op; g += cg * op; b += cb * op; a += op; // (topmost shape wins; shapes never overlap translucently)
         break;
       }
     }
@@ -79,6 +88,7 @@ function ico(images) {
 const root = path.join(__dirname, '..');
 const web = path.join(root, '..', 'web', 'static');
 fs.mkdirSync(path.join(root, 'build'), { recursive: true });
+// small sizes use the chunkier tray drawing (the fine one turns to mush at 16-24 px)
 fs.writeFileSync(path.join(root, 'build', 'icon.ico'), ico([16, 24, 32, 48, 64, 128, 256].map(size => ({ size, data: raster(size <= 32 ? TRAY : MARK, size) }))));
 fs.writeFileSync(path.join(root, 'assets', 'icon.png'), raster(MARK, 256));
 fs.writeFileSync(path.join(root, 'assets', 'icon.svg'), svg(MARK));
