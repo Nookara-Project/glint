@@ -88,15 +88,9 @@ function ico(images) {
 const root = path.join(__dirname, '..');
 const web = path.join(root, '..', 'web', 'static');
 fs.mkdirSync(path.join(root, 'build'), { recursive: true });
-// small sizes use the chunkier tray drawing (the fine one turns to mush at 16-24 px)
-fs.writeFileSync(path.join(root, 'build', 'icon.ico'), ico([16, 24, 32, 48, 64, 128, 256].map(size => ({ size, data: raster(size <= 32 ? TRAY : MARK, size) }))));
-fs.writeFileSync(path.join(root, 'assets', 'icon.png'), raster(MARK, 256));
-fs.writeFileSync(path.join(root, 'assets', 'icon.svg'), svg(MARK));
+// The APP icon (build/icon.ico + assets/icon.png = window/taskbar, web/static glint-icon*) is the yellow Hearth-style tile since
+// 2026-12-19, made in CLAUDE/app-icons (make.mjs + export.mjs + ico.mjs, every size cut from one render). This script now
+// only writes the tray icons. assets/icon.svg (the in-app titlebar mark) stays the flat mark on purpose.
 fs.writeFileSync(path.join(root, 'assets', 'tray.png'), raster(TRAY, 32));
 fs.writeFileSync(path.join(root, 'assets', 'tray-rec.png'), raster([...TRAY, REC_DOT], 32));
-if (fs.existsSync(path.join(root, '..', 'web'))) {
-  fs.mkdirSync(web, { recursive: true });
-  fs.writeFileSync(path.join(web, 'glint-512.png'), raster(MARK, 512));
-  fs.writeFileSync(path.join(web, 'glint-icon.svg'), svg(MARK));
-}
-console.log('icons written');
+console.log('tray icons written');

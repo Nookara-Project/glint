@@ -411,7 +411,7 @@
     var path = location.pathname.replace(/\/+$/, '') || '/';
     var onBrowse = path === BASE || path === BASE + '/';
     nav.appendChild(link(BASE + '/', { class: 'nav-logo', 'aria-label': 'Glint home' },
-      BOOT.icon ? h('img', { src: BASE + '/icon.svg?v=2', alt: '' }) : h('span', { class: 'logo-mark' }),
+      BOOT.icon ? h('img', { src: BASE + '/icon.svg?v=3', alt: '' }) : h('span', { class: 'logo-mark' }),
       h('span', { text: 'Glint' }), h('span', { class: 'nav-tag', text: 'BETA' })));
     nav.appendChild(h('div', { class: 'nav-links' },
       link(BASE + '/', { class: 'nav-link' + (onBrowse ? ' active' : '') }, icon('film'), h('span', { class: 'lbl', text: 'Browse' })),

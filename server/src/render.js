@@ -81,7 +81,7 @@ function create(cfg) {
       const d = description || (profile ? `${profile.user.username}'s game clips on Glint` : 'Game clips from the Nookara community.');
       meta = [['property', 'og:type', 'website'], ['property', 'og:title', title], ['property', 'og:description', d], ['name', 'description', d], ['name', 'twitter:card', 'summary']];
       if (profile && profile.user.avatar) meta.push(['property', 'og:image', profile.user.avatar]);
-      else if (hasPng()) meta.push(['property', 'og:image', `${cfg.publicBase}/icon-512.png?v=2`]);
+      else if (hasPng()) meta.push(['property', 'og:image', `${cfg.publicBase}/icon-512.png?v=3`]);
       if (profile && profile.user.color && /^#[0-9a-f]{6}$/i.test(profile.user.color)) meta.push(['name', 'theme-color', profile.user.color]);
     }
     meta.unshift(['property', 'og:site_name', 'Glint']);
@@ -96,8 +96,8 @@ function create(cfg) {
   ${metaHtml}
   ${noindex ? '<meta name="robots" content="noindex">' : ''}
   ${oembedLess}
-  <link rel="icon" href="${B}/icon.svg?v=2" type="image/svg+xml">
-  ${hasPng() ? `<link rel="apple-touch-icon" href="${B}/icon-512.png?v=2">` : ''}
+  <link rel="icon" href="${B}/icon.svg?v=3" type="image/svg+xml">
+  ${hasPng() ? `<link rel="apple-touch-icon" href="${B}/icon-512.png?v=3">` : ''}
   <meta name="theme-color" content="#151517">
   <link rel="stylesheet" href="${B}/static/glint.css?v=${V.css}">
 </head>
